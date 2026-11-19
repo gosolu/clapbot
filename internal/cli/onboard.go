@@ -26,7 +26,7 @@ func RunOnboarding(homeDir string) error {
 	}
 	apiKey := defProf.APIKey
 	baseURL := defProf.BaseURL
-	workspace := cfg.Workspace
+	workspace := cfg.Workspace()
 
 	enableTelegram := cfg.Channels.Telegram.Enabled
 	tgToken := cfg.Channels.Telegram.BotToken
@@ -109,7 +109,8 @@ func RunOnboarding(homeDir string) error {
 		APIKey:   strings.TrimSpace(apiKey),
 		BaseURL:  strings.TrimSpace(baseURL),
 	}
-	cfg.Workspace = config.ExpandPath(workspace)
+	cfg.Paths.Workspace = config.ExpandPath(workspace)
+	cfg.Layout.Paths = cfg.Paths
 
 	cfg.Channels.Telegram.Enabled = enableTelegram
 	cfg.Channels.Telegram.BotToken = strings.TrimSpace(tgToken)

@@ -15,6 +15,30 @@ type MemoryHit struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// ClearMemoryBySourcePrefix removes all indexed memory entries whose source starts with prefix.
+func (s *SQLiteStore) ClearMemoryBySourcePrefix(ctx context.Context, prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	likePat := prefix + "%"
+	if _, err := tx.ExecContext(ctx, `DELETE FROM memory_entries WHERE source LIKE ?`, likePat); err != nil {
+		return err
+	}
+	if s.hasFTS5 {
+		_, _ = tx.ExecContext(ctx, `DELETE FROM memory_fts WHERE source LIKE ?`, likePat)
+	}
+	return tx.Commit()
+}
+
 // IndexMemoryEntry indexes or updates a memory topic/note in SQLite (and FTS5 when available).
 func (s *SQLiteStore) IndexMemoryEntry(ctx context.Context, topic, content, source string) error {
 	s.writeMu.Lock()
@@ -44,8 +68,8 @@ func (s *SQLiteStore) IndexMemoryEntry(ctx context.Context, topic, content, sour
 	return tx.Commit()
 }
 
-// SearchMemory searches indexed memory notes and conversation history.
-func (s *SQLiteStore) SearchMemory(ctx context.Context, query string, limit int) ([]MemoryHit, error) {
+// SearchMemory searches indexed memory notes (optionally filtered by sourcePrefixes) and conversation history.
+func (s *SQLiteStore) SearchMemory(ctx context.Context, query string, sourcePrefixes []string, limit int) ([]MemoryHit, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
@@ -65,22 +89,29 @@ func (s *SQLiteStore) SearchMemory(ctx context.Context, query string, limit int)
 		}
 	}
 
+	scanLimit := limit
+	if len(sourcePrefixes) > 0 && scanLimit < 100 {
+		scanLimit = 100
+	}
+
 	if s.hasFTS5 {
 		ftsQuery := sanitizeFTSQuery(query)
 		if ftsQuery != "" {
 			rows, err := s.db.QueryContext(ctx,
 				`SELECT topic, content, source FROM memory_fts WHERE memory_fts MATCH ? LIMIT ?`,
-				ftsQuery, limit,
+				ftsQuery, scanLimit,
 			)
 			if err == nil {
 				for rows.Next() {
 					var topic, content, source string
 					if err := rows.Scan(&topic, &content, &source); err == nil {
-						addHit(MemoryHit{
-							Source:  source,
-							Topic:   topic,
-							Snippet: truncateSnippet(content, 400),
-						})
+						if matchesSourcePrefixes(source, sourcePrefixes) {
+							addHit(MemoryHit{
+								Source:  source,
+								Topic:   topic,
+								Snippet: truncateSnippet(content, 400),
+							})
+						}
 					}
 				}
 				_ = rows.Close()
@@ -94,19 +125,21 @@ func (s *SQLiteStore) SearchMemory(ctx context.Context, query string, limit int)
 			`SELECT topic, content, source, updated_at FROM memory_entries
 			 WHERE topic LIKE ? OR content LIKE ?
 			 ORDER BY updated_at DESC LIMIT ?`,
-			likePat, likePat, limit,
+			likePat, likePat, scanLimit,
 		)
 		if err == nil {
 			for rows.Next() {
 				var topic, content, source string
 				var updatedAt time.Time
 				if err := rows.Scan(&topic, &content, &source, &updatedAt); err == nil {
-					addHit(MemoryHit{
-						Source:    source,
-						Topic:     topic,
-						Snippet:   truncateSnippet(content, 400),
-						UpdatedAt: updatedAt,
-					})
+					if matchesSourcePrefixes(source, sourcePrefixes) {
+						addHit(MemoryHit{
+							Source:    source,
+							Topic:     topic,
+							Snippet:   truncateSnippet(content, 400),
+							UpdatedAt: updatedAt,
+						})
+					}
 				}
 			}
 			_ = rows.Close()
@@ -140,6 +173,18 @@ func (s *SQLiteStore) SearchMemory(ctx context.Context, query string, limit int)
 	}
 
 	return hits, nil
+}
+
+func matchesSourcePrefixes(source string, prefixes []string) bool {
+	if len(prefixes) == 0 {
+		return true
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(source, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeFTSQuery(q string) string {

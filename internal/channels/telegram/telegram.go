@@ -258,7 +258,7 @@ func (b *Bot) handleInbound(ctx context.Context, msg *tgMessage) {
 		ChatID:           chatID,
 		Input:            text,
 		Parts:            parts,
-		DefaultWorkspace: b.engine.Config().Workspace,
+		DefaultWorkspace: b.engine.Config().Workspace(),
 	}
 
 	if err := channels.ExecuteChannelTurn(

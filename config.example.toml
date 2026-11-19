@@ -8,12 +8,11 @@
 # Environment variables can be referenced with ${VAR_NAME} or ${VAR_NAME:-default}.
 # ==============================================================================
 
+# Default agent folder under ~/.clapbot/agents/<name>
+default_agent = "main"
+
 # Default profile alias to use for conversations (must exist in [profiles])
 default_profile = "default"
-
-# Root workspace directory for agent tool execution (file editing, shell commands).
-# Leading ~/ is automatically expanded to the user's home directory.
-workspace = "~/.clapbot/workspace"
 
 # Token budget threshold for conversation history compaction.
 # When the session context exceeds this budget, Clapbot automatically summarizes
@@ -26,6 +25,17 @@ gateway_addr = "127.0.0.1:8765"
 # Optional shared bearer token for securing Gateway HTTP and WebSocket endpoints.
 # If left empty, local loopback connections do not require authentication.
 gateway_token = ""
+
+# ------------------------------------------------------------------------------
+# Storage Paths
+#
+# Optional directory overrides. Leading ~/ is automatically expanded.
+# ------------------------------------------------------------------------------
+[paths]
+# workspace    = "~/.clapbot/workspace"
+# work         = "~/.clapbot/work"
+# uploads      = "~/.clapbot/uploads"
+# extra_skills = []
 
 # ------------------------------------------------------------------------------
 # LLM Model Profiles
@@ -145,7 +155,6 @@ bots = []          # Bot accounts permitted for proactive observation
 [superagent]
 accept_mode = "observe" # "off" | "observe" (default) | "auto"
 max_slots = 3           # Concurrent worker session limit (+1 reserved for human wakes)
-# work_root = "~/.clapbot/work"
 # prepare_command = "git worktree add -B ${CLAPBOT_NAME} ${CLAPBOT_DIR} main"
 
 # [[superagent.rules]]
@@ -166,21 +175,12 @@ search_provider = "duckduckgo"
 # fetch_api_key = "${DEEPSEEK_API_KEY}"  # Optional override for DeepSeek Fetch API
 
 # ------------------------------------------------------------------------------
-# Sub-agents
+# Agents (~/.clapbot/agents/<name>/)
 #
-# Specialized sub-agents exposed to the parent agent as callable tools via agent.AsTool.
+# Agents and sub-agents are configured as directories under ~/.clapbot/agents/
+# containing agent.toml (model profile, tool/skill filters, memory scope) and
+# prompt.md (system instructions), plus an optional SOUL.md persona file.
 # ------------------------------------------------------------------------------
-[[subagents]]
-name = "researcher"
-description = "Research sub-agent for web search, reading documentation, and summarizing findings."
-profile = "default"
-system_prompt = "You are a specialized research assistant. Find relevant facts and synthesize clear summaries."
-
-[[subagents]]
-name = "coder"
-description = "Coding sub-agent for inspecting, writing, and testing code in the workspace."
-profile = "default"
-system_prompt = "You are a specialized programming assistant. Focus on clean code, test coverage, and precision."
 
 # ------------------------------------------------------------------------------
 # MCP (Model Context Protocol) Servers

@@ -15,8 +15,8 @@ Inspired by **OpenClaw**, **Nanobot**, and **ZeroClaw**.
   - **Telegram Bot Channel:** Pure HTTP long-polling (`getUpdates`), sender allowlist, rate-limit-safe live message editing (`edit` / `final` stream modes), and photo/document transfer.
   - **Feishu / Lark Bot Channel:** WebSocket long-connection mode (no public IP or webhook server required) with pure-Go protobuf frame decoding, live message editing, and file transfer.
 - **Hybrid Memory Architecture:**
-  - **SQLite (`~/.clapbot/clapbot.db`):** Implements `react.Store` for conversation history, session/workspace bindings, cron schedules, and **FTS5** full-text search.
-  - **Human-Editable Markdown (`~/.clapbot/{SOUL,USER,MEMORY}.md` + `memory/*.md`):** Composed dynamically into the system prompt on every turn and updated via `memory_read`, `memory_save`, and `memory_search` tools.
+  - **SQLite (`~/.clapbot/state/clapbot.db`):** Implements `react.Store` for conversation history, session/workspace bindings, cron schedules, and **FTS5** full-text search.
+  - **Folder-Based Agents & Markdown Memory (`~/.clapbot/agents/<name>/{agent.toml,prompt.md,SOUL.md}` + `memory/{USER.md,MEMORY.md,topics/*.md,daily/*.md}`):** Composed dynamically into the system prompt on every turn and updated via `memory_read`, `memory_save`, and `memory_search` tools.
 - **Proactive Cron & One-Shot Timers:** Persistent scheduler with `schedule_create`, `schedule_list`, and `schedule_delete` tools that wake the agent and push results to Telegram, Feishu, or CLI.
 - **Built-in Web, Channel & MCP Tools:**
   - `web_fetch` (HTML-to-Markdown, DeepSeek Fetch) and `web_search` (DuckDuckGo, Brave, Tavily, DeepSeek).
@@ -67,7 +67,8 @@ CGO_ENABLED=0 go build -o clapbot ./cmd/clapbot
 | `/schedules` | List active cron jobs and one-shot timers |
 | `/tools` | List all registered tools (including MCP and sub-agent tools) |
 | `/skills` | List all loaded `SKILL.md` skills |
-| `/status` | Show session, model, workspace, and runtime status |
+| `/agents` | List configured agents and sub-agents |
+| `/status` | Show agent, session, model, workspace, and runtime status |
 | `/detach` | Detach CLI from the background Gateway daemon |
 | `/exit` | Exit the CLI REPL |
 

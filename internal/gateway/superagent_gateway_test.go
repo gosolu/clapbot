@@ -46,7 +46,7 @@ func TestSuperAgentGatewayEndpoints(t *testing.T) {
 	}
 	router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, mock.New(mock.Text("ok")))
 
-	eng, err := runtime.NewEngine(cfg, st, router)
+	eng, err := runtime.NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}

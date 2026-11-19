@@ -35,7 +35,7 @@ func TestFeishuInboundSuperAgentTrigger(t *testing.T) {
 		mock.Text("OK"),
 	))
 
-	eng, err := runtime.NewEngine(cfg, st, router)
+	eng, err := runtime.NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}

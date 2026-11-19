@@ -35,7 +35,7 @@ func TestGatewayServerAndClientStream(t *testing.T) {
 		mock.Text("Streaming over WebSocket works!"),
 	))
 
-	eng, err := runtime.NewEngine(cfg, st, router)
+	eng, err := runtime.NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestGatewayTokenAuth(t *testing.T) {
 		mock.Text("Auth test response"),
 	))
 
-	eng, err := runtime.NewEngine(cfg, st, router)
+	eng, err := runtime.NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}

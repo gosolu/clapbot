@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"iter"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/gosolu/clapbot/internal/provider"
 	"github.com/gosolu/clapbot/internal/store"
 	"github.com/gosolu/clapbot/internal/superagent"
+	"github.com/gosolu/react"
 	"github.com/gosolu/react/provider/mock"
 )
 
@@ -41,7 +44,7 @@ func TestEngineTurnAndCommands(t *testing.T) {
 	)
 	router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, mockProv)
 
-	eng, err := NewEngine(cfg, st, router)
+	eng, err := NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -113,7 +116,7 @@ func TestEngineSuperAgentPolicyCommands(t *testing.T) {
 	mockProv := mock.New(mock.Text("ok"))
 	router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, mockProv)
 
-	eng, err := NewEngine(cfg, st, router)
+	eng, err := NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -198,7 +201,7 @@ func TestEngineSuperAgentTicketAndAttentionCommands(t *testing.T) {
 	}
 	router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, mock.New(mock.Text("ok")))
 
-	eng, err := NewEngine(cfg, st, router)
+	eng, err := NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -328,5 +331,150 @@ func TestEngineSuperAgentTicketAndAttentionCommands(t *testing.T) {
 	}
 	if !strings.Contains(cmdRes.Output, "dismissed") {
 		t.Fatalf("unexpected /dismiss output: %s", cmdRes.Output)
+	}
+}
+
+type capturingProvider struct {
+	inner    react.Provider
+	systems  []string
+	toolSets [][]string
+}
+
+func (c *capturingProvider) Name() string { return c.inner.Name() }
+
+func (c *capturingProvider) record(req *react.Request) {
+	c.systems = append(c.systems, req.System)
+	var names []string
+	for _, t := range req.Tools {
+		names = append(names, t.Name)
+	}
+	c.toolSets = append(c.toolSets, names)
+}
+
+func (c *capturingProvider) Generate(ctx context.Context, req *react.Request) (*react.Response, error) {
+	c.record(req)
+	return c.inner.Generate(ctx, req)
+}
+
+func (c *capturingProvider) Stream(ctx context.Context, req *react.Request) iter.Seq2[react.StreamEvent, error] {
+	c.record(req)
+	return c.inner.Stream(ctx, req)
+}
+
+func TestEngineAgentSpecsFiltersAndLivePrompt(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	cfg, err := config.Load(tmp)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	// Add a custom non-subagent default agent with strict tool/skill filters
+	customDir := cfg.Layout.AgentDir("analyst")
+	if err := os.MkdirAll(customDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	agentTOML := `name = "analyst"
+description = "Read-only analyst agent"
+subagent = false
+
+[tools]
+allow = ["read_file", "list_dir", "memory_*", "subagent_*"]
+deny  = ["memory_save"]
+
+[skills]
+allow = ["memory-organization"]
+
+[memory]
+scope = "shared"
+`
+	if err := os.WriteFile(cfg.Layout.AgentTOML("analyst"), []byte(agentTOML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Layout.AgentPrompt("analyst"), []byte("ANALYST_PROMPT_V1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Layout.AgentSoul("analyst"), []byte("ANALYST_SOUL_V1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.DefaultAgent = "analyst"
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	router, err := provider.NewRouter(cfg)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	capProv := &capturingProvider{
+		inner: mock.New(mock.Text("first reply"), mock.Text("second reply")),
+	}
+	router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, capProv)
+
+	eng, err := NewEngine(cfg, nil, st, router)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// Verify skill filtering
+	skills := eng.Agent().Skills()
+	if len(skills) != 1 || skills[0].Name != "memory-organization" {
+		t.Fatalf("expected only memory-organization skill, got %+v", skills)
+	}
+
+	// Verify /agents command lists active agents (analyst, coder, researcher)
+	agentsCmd, err := eng.HandleCommand(ctx, TurnRequest{SessionID: "s1", Input: "/agents"})
+	if err != nil || !agentsCmd.Handled {
+		t.Fatalf("/agents failed: %v", err)
+	}
+	for _, name := range []string{"analyst", "researcher", "coder"} {
+		if !strings.Contains(agentsCmd.Output, name) {
+			t.Fatalf("expected /agents output to list %q:\n%s", name, agentsCmd.Output)
+		}
+	}
+
+	// First turn: verify prompt.md + SOUL.md arrived in req.System and filtered tools were enforced (no shell, no memory_save, has subagent_researcher)
+	if _, _, err := eng.RunTurn(ctx, TurnRequest{SessionID: "s1", Channel: "cli", Input: "hello"}); err != nil {
+		t.Fatalf("RunTurn 1: %v", err)
+	}
+	if len(capProv.systems) != 1 {
+		t.Fatalf("expected 1 model call, got %d", len(capProv.systems))
+	}
+	sys1 := capProv.systems[0]
+	pIdx := strings.Index(sys1, "ANALYST_PROMPT_V1")
+	sIdx := strings.Index(sys1, "ANALYST_SOUL_V1")
+	if pIdx < 0 || sIdx <= pIdx {
+		t.Fatalf("expected ANALYST_PROMPT_V1 before ANALYST_SOUL_V1 in req.System:\n%s", sys1)
+	}
+
+	toolSet := make(map[string]bool)
+	for _, tn := range capProv.toolSets[0] {
+		toolSet[tn] = true
+	}
+	if toolSet["shell"] || toolSet["write_file"] || toolSet["memory_save"] {
+		t.Fatalf("filtered-out tools leaked into request: %v", capProv.toolSets[0])
+	}
+	if !toolSet["read_file"] || !toolSet["memory_read"] || !toolSet["subagent_researcher"] {
+		t.Fatalf("expected allowed tools including subagent_researcher, got: %v", capProv.toolSets[0])
+	}
+
+	// Edit prompt.md and SOUL.md on disk -> verify next turn picks them up without restart
+	if err := os.WriteFile(cfg.Layout.AgentPrompt("analyst"), []byte("ANALYST_PROMPT_V2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Layout.AgentSoul("analyst"), []byte("ANALYST_SOUL_V2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.RunTurn(ctx, TurnRequest{SessionID: "s1", Channel: "cli", Input: "hello again"}); err != nil {
+		t.Fatalf("RunTurn 2: %v", err)
+	}
+	sys2 := capProv.systems[1]
+	if !strings.Contains(sys2, "ANALYST_PROMPT_V2") || !strings.Contains(sys2, "ANALYST_SOUL_V2") {
+		t.Fatalf("expected live prompt/soul reload in second turn:\n%s", sys2)
 	}
 }

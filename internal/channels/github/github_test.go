@@ -90,7 +90,7 @@ func TestGitHubPollIssuesAndComments(t *testing.T) {
 		mock.Text("OK"),
 	))
 
-	eng, err := runtime.NewEngine(cfg, st, router)
+	eng, err := runtime.NewEngine(cfg, nil, st, router)
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestGitHubPollPullClose(t *testing.T) {
 	router, _ := provider.NewRouter(cfg)
 	router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock"}, mock.New())
 
-	eng, _ := runtime.NewEngine(cfg, st, router)
+	eng, _ := runtime.NewEngine(cfg, nil, st, router)
 	defer func() { _ = eng.Close() }()
 
 	bot := New(cfg.Channels.GitHub, eng)

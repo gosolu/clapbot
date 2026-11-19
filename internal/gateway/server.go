@@ -55,6 +55,7 @@ func NewServer(addr string, eng *runtime.Engine) *Server {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /api/sessions", s.auth(s.handleListSessions))
 	mux.HandleFunc("GET /api/profiles", s.auth(s.handleListProfiles))
+	mux.HandleFunc("GET /api/agents", s.auth(s.handleListAgents))
 	mux.HandleFunc("POST /api/command", s.auth(s.handleCommand))
 	mux.HandleFunc("POST /api/turn", s.auth(s.handleTurn))
 	mux.HandleFunc("GET /api/tickets", s.auth(s.handleListTickets))
@@ -128,9 +129,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "ok",
-		"home_dir":        s.engine.Config().HomeDir,
+		"home_dir":        s.engine.Config().Home(),
+		"default_agent":   s.engine.Config().DefaultAgent,
 		"default_profile": s.engine.Config().DefaultProfile,
-		"workspace":       s.engine.Config().Workspace,
+		"workspace":       s.engine.Config().Workspace(),
+	})
+}
+
+func (s *Server) handleListAgents(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"default_agent": s.engine.Config().DefaultAgent,
+		"agents":        s.engine.Agents(),
 	})
 }
 

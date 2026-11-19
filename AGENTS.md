@@ -48,7 +48,7 @@ make verify         # Run fmt-check, vet, and tests
      - Session persistence via `react.Store` (`internal/store/sqlite.go`)
      - Multi-profile model routing via `react.Provider` (`internal/provider/router.go`)
      - External tool ecosystems (MCP) via `react.Plugin` and `react.NewRawTool` (`internal/mcp/plugin.go`)
-     - Dynamic system prompt composition (`SOUL.md`, `USER.md`, `MEMORY.md`, `<workspace>/CLAPBOT.md` or `AGENTS.md`) via `react.Hooks.BeforeModel` (`internal/runtime/engine.go`)
+     - Dynamic system prompt composition (`agents/<name>/prompt.md`, `agents/<name>/SOUL.md`, `memory/USER.md`, `memory/MEMORY.md`, `<workspace>/CLAPBOT.md` or `AGENTS.md`) via `react.Hooks.BeforeModel` (`internal/runtime/engine.go`)
      - Per-session filesystem/shell workspace scoping via `react.WithRunTools(...)` (`internal/runtime/engine.go`)
 3. **RunContext Propagation**:
    - Channel-aware tools (`schedule_create`, `channel_send_message`, `channel_send_file`) read the active session's metadata from `react.RunContextFrom(ctx)` using keys defined in `internal/tools/cron`:
@@ -61,6 +61,31 @@ make verify         # Run fmt-check, vet, and tests
 
 ---
 
+## Home Layout (`~/.clapbot` / `$CLAPBOT_HOME`)
+
+```text
+~/.clapbot/
+├── config.toml                     # global: default_agent, default_profile, [paths], [profiles], [permissions], [logging], [channels], [web], [mcp_servers], [superagent]
+├── agents/
+│   └── <name>/
+│       ├── agent.toml              # profile, subagent flag, max_turns, [tools]/[skills] allow/deny, [permissions], [memory] scope
+│       ├── prompt.md               # human-authored system prompt (read-only to tools)
+│       ├── SOUL.md                 # optional additive persona layer (editable via memory_save target=SOUL)
+│       └── memory/                 # used when [memory] scope = "private"
+├── skills/                         # user-installed SKILL.md skills
+├── plugins/                        # reserved directory (not loaded yet)
+├── memory/                         # shared memory (USER.md, MEMORY.md, topics/*.md, daily/YYYY-MM-DD.md)
+├── state/
+│   └── clapbot.db                  # SQLite: sessions, channel_bindings, schedules, superagent state, FTS5 index
+├── workspace/                      # default agent workspace (overridable via [paths].workspace)
+├── work/                           # superagent per-ticket worktrees (overridable via [paths].work)
+├── uploads/                        # inbound channel attachments (overridable via [paths].uploads)
+└── logs/
+    └── clapbot.log
+```
+
+---
+
 ## 3. Repository Structure
 
 ```text
@@ -68,15 +93,18 @@ clapbot/
 ├── cmd/clapbot/main.go               # CLI entrypoint & subcommands (chat, run, serve, onboard, status, service)
 ├── internal/
 │   ├── config/
-│   │   ├── config.go                 # ~/.clapbot/config.toml schema, loader, saver & ${ENV} expansion (with config.yaml compat)
-│   │   └── defaults.go               # Default SOUL.md, USER.md, MEMORY.md, and config.toml templates
+│   │   ├── config.go                 # ~/.clapbot/config.toml schema, loader, saver & ${ENV} expansion
+│   │   ├── layout.go                 # Layout path resolver and legacy v1 layout detector
+│   │   └── defaults.go               # Default agent specs, prompts, memory files, and config.toml templates
+│   ├── agents/
+│   │   └── spec.go                   # Folder-based agent spec loader & validator (agents/<name>/agent.toml + prompt.md)
 │   ├── provider/
 │   │   └── router.go                 # Multi-profile react.Provider wrapper (openai, anthropic, deepseek, gemini, opencode, mock)
 │   ├── store/
 │   │   ├── sqlite.go                 # SQLite react.Store + sessions, channel_bindings, and schedules tables
 │   │   └── fts.go                    # SQLite FTS5 & fallback search across memory entries and session history
 │   ├── memory/
-│   │   ├── manager.go                # Manages SOUL.md, USER.md, MEMORY.md, memory/*.md & FTS5 sync
+│   │   ├── manager.go                # Scoped memory manager (prompt.md, SOUL.md, USER.md, MEMORY.md, topics/, daily/) & FTS5 sync
 │   │   └── tools.go                  # react.Tool: memory_read, memory_save, memory_search
 │   ├── runtime/
 │   │   ├── engine.go                 # Central Engine wrapping react.Agent, sub-agents, hooks & compaction
@@ -136,3 +164,5 @@ clapbot/
   - Register the channel in `runServe` (`cmd/clapbot/main.go`).
 - **Adding a Bundled Skill**:
   - Create `skills/builtin/<skill-name>/SKILL.md` with valid `name` (matching the directory name) and `description` YAML frontmatter. It is embedded automatically via `//go:embed *` in `skills/builtin/skills.go`.
+- **Adding an Agent**:
+  - Create `~/.clapbot/agents/<name>/agent.toml` (`name` matching the directory name, `subagent = true` to expose as `subagent_<name>`, `[tools]` / `[skills]` filters, `[memory] scope`) and `prompt.md`. Set `default_agent = "<name>"` in `config.toml` to switch the primary assistant.

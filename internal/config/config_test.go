@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +14,9 @@ func TestEnsureLayoutAndLoadTOML(t *testing.T) {
 	cfg, err := Load(tmp)
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.DefaultAgent != "main" {
+		t.Fatalf("expected default_agent=main, got %q", cfg.DefaultAgent)
 	}
 	if cfg.DefaultProfile != "default" {
 		t.Fatalf("expected default_profile=default, got %q", cfg.DefaultProfile)
@@ -25,10 +29,46 @@ func TestEnsureLayoutAndLoadTOML(t *testing.T) {
 		t.Fatalf("expected expanded APIKey sk-test-123, got %q", defProf.APIKey)
 	}
 
-	for _, name := range []string{"SOUL.md", "USER.md", "MEMORY.md", "config.toml"} {
-		if _, err := os.Stat(filepath.Join(tmp, name)); err != nil {
-			t.Errorf("expected %s to exist: %v", name, err)
+	expectedFiles := []string{
+		"config.toml",
+		"plugins/README.txt",
+		"memory/USER.md",
+		"memory/MEMORY.md",
+		"agents/main/agent.toml",
+		"agents/main/prompt.md",
+		"agents/researcher/agent.toml",
+		"agents/researcher/prompt.md",
+		"agents/coder/agent.toml",
+		"agents/coder/prompt.md",
+	}
+	for _, rel := range expectedFiles {
+		if _, err := os.Stat(filepath.Join(tmp, rel)); err != nil {
+			t.Errorf("expected %s to exist: %v", rel, err)
 		}
+	}
+
+	expectedDirs := []string{
+		"agents", "skills", "plugins", "memory/topics", "memory/daily",
+		"state", "workspace", "work", "uploads", "logs",
+	}
+	for _, rel := range expectedDirs {
+		info, err := os.Stat(filepath.Join(tmp, rel))
+		if err != nil || !info.IsDir() {
+			t.Errorf("expected dir %s to exist: err=%v", rel, err)
+		}
+	}
+
+	if cfg.DBPath() != filepath.Join(tmp, "state", "clapbot.db") {
+		t.Fatalf("unexpected DBPath: %s", cfg.DBPath())
+	}
+
+	// Editing prompt.md and removing coder must survive subsequent Load calls.
+	customPrompt := "# Custom Main Prompt"
+	if err := os.WriteFile(cfg.Layout.AgentPrompt("main"), []byte(customPrompt), 0600); err != nil {
+		t.Fatalf("write prompt.md: %v", err)
+	}
+	if err := os.RemoveAll(cfg.Layout.AgentDir("coder")); err != nil {
+		t.Fatalf("remove coder dir: %v", err)
 	}
 
 	// Test Save round-trip
@@ -44,32 +84,117 @@ func TestEnsureLayoutAndLoadTOML(t *testing.T) {
 	if reloaded.GatewayAddr != "127.0.0.1:9999" {
 		t.Fatalf("expected saved gateway_addr=127.0.0.1:9999, got %q", reloaded.GatewayAddr)
 	}
+	gotPrompt, err := os.ReadFile(reloaded.Layout.AgentPrompt("main"))
+	if err != nil || string(gotPrompt) != customPrompt {
+		t.Fatalf("expected custom prompt preserved, got %q (err=%v)", string(gotPrompt), err)
+	}
+	if _, err := os.Stat(reloaded.Layout.AgentDir("coder")); !os.IsNotExist(err) {
+		t.Fatalf("deleted default agent should not be re-seeded when agents/ is non-empty")
+	}
 }
 
-func TestLegacyYAMLCompat(t *testing.T) {
-	tmp := t.TempDir()
-	// Create legacy config.yaml only
-	yamlContent := `default_profile: fast
-gateway_addr: 127.0.0.1:8888
-profiles:
-  fast:
-    provider: openai
-    model: gpt-4o-mini
-    api_key: sk-legacy-key
-`
-	if err := os.WriteFile(filepath.Join(tmp, "config.yaml"), []byte(yamlContent), 0600); err != nil {
-		t.Fatalf("write config.yaml: %v", err)
+func TestDetectLegacyLayout(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+		want  string
+	}{
+		{
+			name: "root SOUL.md",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "SOUL.md"), []byte("old"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "SOUL.md",
+		},
+		{
+			name: "root clapbot.db",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "clapbot.db"), []byte("sqlite"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "clapbot.db",
+		},
+		{
+			name: "legacy config.yaml",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("default_profile: default\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "config.yaml",
+		},
+		{
+			name: "config.toml with [[subagents]]",
+			setup: func(t *testing.T, dir string) {
+				tomlCfg := "default_profile = \"default\"\n[[subagents]]\nname = \"researcher\"\n"
+				if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(tomlCfg), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "[[subagents]]",
+		},
 	}
 
-	cfg, err := Load(tmp)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			tc.setup(t, tmp)
+			_, err := Load(tmp)
+			if err == nil {
+				t.Fatalf("expected legacy layout error for %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error mentioning %q, got: %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestPathsOverridesAndExpansion(t *testing.T) {
+	fakeUserHome := t.TempDir()
+	t.Setenv("HOME", fakeUserHome)
+
+	clapHome := filepath.Join(t.TempDir(), "clap")
+	if err := os.MkdirAll(clapHome, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfgContent := `default_agent = "main"
+default_profile = "default"
+
+[paths]
+workspace    = "~/custom-ws"
+work         = "~/custom-work"
+uploads      = "~/custom-uploads"
+extra_skills = ["~/my-skills"]
+
+[profiles.default]
+provider = "openai"
+model = "gpt-4o"
+api_key = "test"
+`
+	if err := os.WriteFile(filepath.Join(clapHome, "config.toml"), []byte(cfgContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(clapHome)
 	if err != nil {
-		t.Fatalf("Load legacy YAML failed: %v", err)
+		t.Fatalf("Load failed: %v", err)
 	}
-	if cfg.DefaultProfile != "fast" {
-		t.Fatalf("expected default_profile=fast, got %q", cfg.DefaultProfile)
+	if cfg.Workspace() != filepath.Join(fakeUserHome, "custom-ws") {
+		t.Fatalf("unexpected expanded workspace: %s", cfg.Workspace())
 	}
-	if cfg.Profiles["fast"].APIKey != "sk-legacy-key" {
-		t.Fatalf("expected sk-legacy-key, got %q", cfg.Profiles["fast"].APIKey)
+	if cfg.Layout.WorkDir() != filepath.Join(fakeUserHome, "custom-work") {
+		t.Fatalf("unexpected expanded work dir: %s", cfg.Layout.WorkDir())
+	}
+	if cfg.Layout.UploadsDir() != filepath.Join(fakeUserHome, "custom-uploads") {
+		t.Fatalf("unexpected expanded uploads dir: %s", cfg.Layout.UploadsDir())
+	}
+	extra := cfg.Layout.ExtraSkillsDirs()
+	if len(extra) != 1 || extra[0] != filepath.Join(fakeUserHome, "my-skills") {
+		t.Fatalf("unexpected extra_skills: %v", extra)
 	}
 }
 
@@ -96,13 +221,13 @@ func TestConfigExampleTOML(t *testing.T) {
 		t.Fatalf("Load config.example.toml failed: %v", err)
 	}
 
+	if cfg.DefaultAgent != "main" {
+		t.Errorf("expected default_agent 'main', got %q", cfg.DefaultAgent)
+	}
 	if cfg.DefaultProfile != "default" {
 		t.Errorf("expected default profile 'default', got %q", cfg.DefaultProfile)
 	}
 	if len(cfg.Profiles) < 4 {
 		t.Errorf("expected at least 4 profiles, got %d", len(cfg.Profiles))
-	}
-	if len(cfg.Subagents) != 2 {
-		t.Errorf("expected 2 subagents, got %d", len(cfg.Subagents))
 	}
 }

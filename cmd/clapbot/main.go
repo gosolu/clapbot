@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gosolu/clapbot/internal/agents"
 	"github.com/gosolu/clapbot/internal/channels/feishu"
 	"github.com/gosolu/clapbot/internal/channels/github"
 	"github.com/gosolu/clapbot/internal/channels/telegram"
@@ -216,10 +217,10 @@ func runServe(args []string) error {
 
 	// Register Telegram, Feishu, and GitHub channels
 	if cfg.Channels.Telegram.Enabled {
-		eng.Bus().RegisterChannel(telegram.New(cfg.Channels.Telegram, cfg.UploadsDir(), eng))
+		eng.Bus().RegisterChannel(telegram.New(cfg.Channels.Telegram, cfg.Layout.UploadsDir(), eng))
 	}
 	if cfg.Channels.Feishu.Enabled {
-		eng.Bus().RegisterChannel(feishu.New(cfg.Channels.Feishu, cfg.UploadsDir(), eng))
+		eng.Bus().RegisterChannel(feishu.New(cfg.Channels.Feishu, cfg.Layout.UploadsDir(), eng))
 	}
 	if cfg.Channels.GitHub.Enabled {
 		eng.Bus().RegisterChannel(github.New(cfg.Channels.GitHub, eng))
@@ -236,7 +237,7 @@ func runServe(args []string) error {
 	if err := gw.Start(); err != nil {
 		return err
 	}
-	slog.InfoContext(ctx, "gateway listening", "url", "http://"+gw.Addr(), "home", cfg.HomeDir)
+	slog.InfoContext(ctx, "gateway listening", "url", "http://"+gw.Addr(), "home", cfg.Home())
 
 	<-ctx.Done()
 	slog.Info("shutting down...")
@@ -271,14 +272,29 @@ func runStatus(args []string) error {
 	if err != nil {
 		return err
 	}
+	specs, err := agents.LoadAll(cfg.Layout)
+	if err != nil {
+		return err
+	}
+	if err := agents.Validate(specs, cfg); err != nil {
+		return err
+	}
 	gw := gateway.NewClient(cfg.GatewayAddr, cfg.GatewayToken)
 	alive := gw.Ping(context.Background())
-	svc := &service.Manager{HomeDir: cfg.HomeDir, LogFile: cfg.LogFile()}
+	svc := &service.Manager{HomeDir: cfg.Home(), LogFile: cfg.LogFile()}
 
-	fmt.Printf("Clapbot Home:      %s\n", cfg.HomeDir)
+	fmt.Printf("Clapbot Home:      %s\n", cfg.Home())
 	fmt.Printf("Config File:       %s\n", cfg.ConfigPath())
+	fmt.Printf("Default Agent:     %s (%d loaded)\n", cfg.DefaultAgent, len(specs))
 	fmt.Printf("Default Profile:   %s\n", cfg.DefaultProfile)
-	fmt.Printf("Default Workspace: %s\n", cfg.Workspace)
+	fmt.Printf("Agents Dir:        %s\n", cfg.Layout.AgentsDir())
+	fmt.Printf("Skills Dir:        %s\n", cfg.Layout.SkillsDir())
+	fmt.Printf("Memory Dir:        %s\n", cfg.Layout.MemoryDir())
+	fmt.Printf("State DB:          %s\n", cfg.DBPath())
+	fmt.Printf("Default Workspace: %s\n", cfg.Workspace())
+	fmt.Printf("Work Dir:          %s\n", cfg.Layout.WorkDir())
+	fmt.Printf("Uploads Dir:       %s\n", cfg.Layout.UploadsDir())
+	fmt.Printf("Log File:          %s\n", cfg.LogFile())
 	fmt.Printf("Gateway Address:   %s (reachable: %v)\n", cfg.GatewayAddr, alive)
 	fmt.Printf("Telegram Enabled:  %v\n", cfg.Channels.Telegram.Enabled)
 	fmt.Printf("Feishu Enabled:    %v\n", cfg.Channels.Feishu.Enabled)
@@ -305,7 +321,7 @@ func runService(args []string) error {
 		return err
 	}
 	svc := &service.Manager{
-		HomeDir: cfg.HomeDir,
+		HomeDir: cfg.Home(),
 		LogFile: cfg.LogFile(),
 	}
 	switch action {
@@ -354,6 +370,14 @@ func runService(args []string) error {
 }
 
 func initEngine(cfg *config.Config, enableFile bool) (*runtime.Engine, func(), error) {
+	specs, err := agents.LoadAll(cfg.Layout)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := agents.Validate(specs, cfg); err != nil {
+		return nil, nil, err
+	}
+
 	logFile := ""
 	if enableFile || cfg.Logging.File != "" {
 		logFile = cfg.LogFile()
@@ -375,7 +399,7 @@ func initEngine(cfg *config.Config, enableFile bool) (*runtime.Engine, func(), e
 		}
 		return nil, nil, err
 	}
-	eng, err := runtime.NewEngine(cfg, st, router)
+	eng, err := runtime.NewEngine(cfg, specs, st, router)
 	if err != nil {
 		_ = st.Close()
 		if logCloser != nil {

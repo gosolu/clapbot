@@ -70,7 +70,8 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 - ` + "`/dismiss <id>`" + ` — Dismiss an unavailable evaluation decision
 - ` + "`/tools`" + ` — List registered agent tools
 - ` + "`/skills`" + ` — List loaded progressive-disclosure skills
-- ` + "`/status`" + ` — Show session, model, workspace, and runtime status
+- ` + "`/agents`" + ` — List configured agents and sub-agents
+- ` + "`/status`" + ` — Show agent, session, model, workspace, and runtime status
 - ` + "`/detach`" + ` — Detach CLI from background Gateway daemon
 - ` + "`/exit`" + ` — Exit CLI`),
 		}, nil
@@ -89,12 +90,12 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 		newSID := NewSessionID(prefix)
 		ws := req.DefaultWorkspace
 		if ws == "" {
-			ws = e.cfg.Workspace
+			ws = e.defaultWorkspace()
 		}
 		if sess, _ := e.store.GetSession(ctx, req.SessionID); sess != nil && sess.WorkspaceDir != "" {
 			ws = sess.WorkspaceDir
 		}
-		_, err := e.store.EnsureSession(ctx, newSID, ws, e.cfg.DefaultProfile)
+		_, err := e.store.EnsureSession(ctx, newSID, ws, e.defaultProfile())
 		if err != nil {
 			return CommandResult{Handled: true}, err
 		}
@@ -154,9 +155,9 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 		if sess == nil {
 			ws := req.DefaultWorkspace
 			if ws == "" {
-				ws = e.cfg.Workspace
+				ws = e.defaultWorkspace()
 			}
-			sess, err = e.store.EnsureSession(ctx, targetID, ws, e.cfg.DefaultProfile)
+			sess, err = e.store.EnsureSession(ctx, targetID, ws, e.defaultProfile())
 			if err != nil {
 				return CommandResult{Handled: true}, err
 			}
@@ -304,16 +305,46 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 		}
 		return CommandResult{Handled: true, Output: strings.TrimSpace(b.String())}, nil
 
+	case "/agents":
+		list := e.Agents()
+		if len(list) == 0 {
+			return CommandResult{Handled: true, Output: "No agents configured."}, nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "**Configured Agents (%d)**\n", len(list))
+		for _, a := range list {
+			marker := " "
+			role := "standalone"
+			if a.IsDefault {
+				marker = "*"
+				role = "default"
+			} else if a.Subagent {
+				role = "subagent"
+			}
+			fmt.Fprintf(&b, "%s `%s` [%s] — profile: `%s`, memory: `%s`, tools: %d, skills: %d (`%s`)\n",
+				marker, a.Name, role, a.Profile, a.MemoryScope, a.ToolCount, a.SkillCount, a.Dir)
+		}
+		return CommandResult{Handled: true, Output: strings.TrimSpace(b.String())}, nil
+
 	case "/status":
 		sess, err := e.ensureSessionForTurn(ctx, req)
 		if err != nil {
 			return CommandResult{Handled: true}, err
 		}
 		pcfg, _ := e.router.Describe(sess.Profile)
+		def := e.DefaultAgent()
+		agentName := e.cfg.DefaultAgent
+		agentDir := ""
+		memScope := ""
+		if def != nil {
+			agentName = def.Name
+			agentDir = def.Dir
+			memScope = def.Memory.Scope
+		}
 		return CommandResult{
 			Handled: true,
-			Output: fmt.Sprintf("**Clapbot Status**\n- Session: `%s` (%d messages)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d",
-				sess.ID, sess.MessageCount, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.HomeDir, len(e.agent.Tools()), len(e.agent.Skills())),
+			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d",
+				agentName, agentDir, memScope, sess.ID, sess.MessageCount, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.agent.Skills())),
 		}, nil
 
 	case "/policy":

@@ -48,11 +48,9 @@ func NewWorkerRunner(cfg Config) *WorkerRunner {
 	if cfg.MaxSlots <= 0 {
 		cfg.MaxSlots = 3
 	}
-	if cfg.WorkRoot == "" {
-		home, _ := os.UserHomeDir()
-		cfg.WorkRoot = filepath.Join(home, ".clapbot", "work")
+	if cfg.WorkRoot != "" {
+		_ = os.MkdirAll(cfg.WorkRoot, 0755)
 	}
-	_ = os.MkdirAll(cfg.WorkRoot, 0755)
 
 	return &WorkerRunner{
 		eng:         cfg.Engine,
@@ -98,6 +96,9 @@ func (w *WorkerRunner) acquireSlot(ticketID string, priority bool) (func(), bool
 
 // PrepareTicketDir creates or runs the prepare command for a ticket workspace.
 func (w *WorkerRunner) PrepareTicketDir(ctx context.Context, t *superagent.Ticket) (string, error) {
+	if strings.TrimSpace(w.workRoot) == "" {
+		return "", fmt.Errorf("executor: WorkRoot is required")
+	}
 	ticketDir := filepath.Join(w.workRoot, t.Name)
 	if fi, err := os.Stat(ticketDir); err == nil && fi.IsDir() {
 		return ticketDir, nil

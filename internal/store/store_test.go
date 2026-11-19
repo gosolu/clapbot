@@ -52,15 +52,22 @@ func TestSQLiteStoreCRUDAndFTS(t *testing.T) {
 		t.Fatalf("expected bound session s1, got %q (err=%v)", bound, err)
 	}
 
-	if err := st.IndexMemoryEntry(ctx, "architecture", "We chose modernc.org/sqlite for pure Go.", "MEMORY.md"); err != nil {
+	if err := st.IndexMemoryEntry(ctx, "architecture", "We chose modernc.org/sqlite for pure Go.", "memory/MEMORY.md"); err != nil {
 		t.Fatalf("IndexMemoryEntry: %v", err)
 	}
-	hits, err := st.SearchMemory(ctx, "modernc", 5)
+	hits, err := st.SearchMemory(ctx, "modernc", []string{"memory/"}, 5)
 	if err != nil {
 		t.Fatalf("SearchMemory: %v", err)
 	}
 	if len(hits) == 0 {
 		t.Fatalf("expected at least 1 search hit for modernc")
+	}
+	isolated, err := st.SearchMemory(ctx, "modernc", []string{"agents/other/memory/"}, 5)
+	if err != nil {
+		t.Fatalf("SearchMemory filtered: %v", err)
+	}
+	if len(isolated) != 0 {
+		t.Fatalf("expected 0 hits under different prefix, got %d", len(isolated))
 	}
 }
 

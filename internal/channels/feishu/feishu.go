@@ -317,7 +317,7 @@ func (b *Bot) handleEventJSON(ctx context.Context, raw []byte) {
 			Channel:          "feishu",
 			ChatID:           chatID,
 			Input:            text,
-			DefaultWorkspace: b.engine.Config().Workspace,
+			DefaultWorkspace: b.engine.Config().Workspace(),
 		}
 		if err := channels.ExecuteChannelTurn(ctx, b.engine, b, turnReq, msgID, b.cfg.StreamMode); err != nil {
 			slog.ErrorContext(ctx, "feishu channel turn failed", "chat_id", chatID, "error", err)
