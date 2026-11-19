@@ -20,14 +20,14 @@ type Sender interface {
 
 type sendMessageInput struct {
 	Text    string `json:"text" desc:"Message text (Markdown) to send."`
-	Channel string `json:"channel,omitempty" desc:"Target channel ('telegram', 'feishu', 'cli'). Defaults to current channel."`
+	Channel string `json:"channel,omitempty" desc:"Target channel ('telegram', 'feishu', 'wechat', 'cli'). Defaults to current channel."`
 	ChatID  string `json:"chat_id,omitempty" desc:"Target chat ID. Defaults to current chat_id."`
 }
 
 type sendFileInput struct {
 	FilePath string `json:"file_path" desc:"Path to the file or image to send (relative to workspace or absolute)."`
 	Caption  string `json:"caption,omitempty" desc:"Optional caption for the file or image."`
-	Channel  string `json:"channel,omitempty" desc:"Target channel ('telegram', 'feishu'). Defaults to current channel."`
+	Channel  string `json:"channel,omitempty" desc:"Target channel ('telegram', 'feishu', 'wechat'). Defaults to current channel."`
 	ChatID   string `json:"chat_id,omitempty" desc:"Target chat ID. Defaults to current chat_id."`
 }
 
@@ -35,7 +35,7 @@ type sendFileInput struct {
 func Tools(sender Sender) []react.Tool {
 	sendMsg := react.NewTool(
 		"channel_send_message",
-		"Proactively send a text message to a chat channel (Telegram, Feishu, or CLI).",
+		"Proactively send a text message to a chat channel (Telegram, Feishu, WeChat, or CLI).",
 		func(ctx context.Context, in sendMessageInput) (string, error) {
 			if sender == nil {
 				return "", fmt.Errorf("channel sender not initialized")
@@ -54,7 +54,7 @@ func Tools(sender Sender) []react.Tool {
 
 	sendFile := react.NewTool(
 		"channel_send_file",
-		"Send a local file, document, or image to a chat channel (Telegram or Feishu).",
+		"Send a local file, document, or image to a chat channel (Telegram, Feishu, or WeChat).",
 		func(ctx context.Context, in sendFileInput) (string, error) {
 			if sender == nil {
 				return "", fmt.Errorf("channel sender not initialized")

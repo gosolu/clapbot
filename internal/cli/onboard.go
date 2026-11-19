@@ -1,10 +1,15 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/charmbracelet/huh"
+	"github.com/gosolu/clapbot/internal/channels/wechat"
 	"github.com/gosolu/clapbot/internal/config"
 )
 
@@ -36,6 +41,10 @@ func RunOnboarding(homeDir string) error {
 	fsAppID := cfg.Channels.Feishu.AppID
 	fsAppSecret := cfg.Channels.Feishu.AppSecret
 	fsUsers := strings.Join(cfg.Channels.Feishu.AllowedUsers, ",")
+
+	enableWechat := cfg.Channels.Wechat.Enabled
+	wxUsers := strings.Join(cfg.Channels.Wechat.AllowedUsers, ",")
+	wxLoginNow := false
 
 	form := huh.NewForm(
 		huh.NewGroup(
@@ -94,6 +103,19 @@ func RunOnboarding(homeDir string) error {
 				Title("Feishu Allowed OpenIDs (comma-separated, optional)").
 				Value(&fsUsers),
 		),
+		huh.NewGroup(
+			huh.NewConfirm().
+				Title("Enable WeChat Bot Channel?").
+				Description("Uses WeChat iLink Bot HTTPS long-polling (bind via QR code)").
+				Value(&enableWechat),
+			huh.NewInput().
+				Title("WeChat Allowed User IDs (comma-separated, optional)").
+				Value(&wxUsers),
+			huh.NewConfirm().
+				Title("Run WeChat QR-code login right now?").
+				Description("You can also run `clapbot wechat login` later").
+				Value(&wxLoginNow),
+		),
 	)
 
 	if err := form.Run(); err != nil {
@@ -121,10 +143,43 @@ func RunOnboarding(homeDir string) error {
 	cfg.Channels.Feishu.AppSecret = strings.TrimSpace(fsAppSecret)
 	cfg.Channels.Feishu.AllowedUsers = splitCSV(fsUsers)
 
+	cfg.Channels.Wechat.Enabled = enableWechat
+	cfg.Channels.Wechat.AllowedUsers = splitCSV(wxUsers)
+
 	if err := config.Save(cfg); err != nil {
 		return err
 	}
 	fmt.Printf("✔ Saved configuration to %s\n", cfg.ConfigPath())
+
+	if enableWechat && wxLoginNow {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		var localTokens []string
+		if tok := strings.TrimSpace(cfg.Channels.Wechat.BotToken); tok != "" {
+			localTokens = append(localTokens, tok)
+		}
+		res, err := wechat.RunQRLogin(ctx, wechat.QRLoginOptions{
+			BaseURL:     cfg.Channels.Wechat.BaseURL,
+			RouteTag:    cfg.Channels.Wechat.RouteTag,
+			LocalTokens: localTokens,
+		})
+		if err != nil {
+			return fmt.Errorf("wechat login failed: %w", err)
+		}
+		if res.Connected {
+			cfg.Channels.Wechat.Enabled = true
+			cfg.Channels.Wechat.BotToken = res.BotToken
+			cfg.Channels.Wechat.AccountID = res.AccountID
+			cfg.Channels.Wechat.BaseURL = res.BaseURL
+			cfg.Channels.Wechat.UserID = res.UserID
+			if err := config.Save(cfg); err != nil {
+				return err
+			}
+			fmt.Printf("✔ Connected WeChat bot (%s) and saved credentials to %s\n", res.AccountID, cfg.ConfigPath())
+		}
+	} else if enableWechat && strings.TrimSpace(cfg.Channels.Wechat.BotToken) == "" {
+		fmt.Println("Next step: run `clapbot wechat login` to scan the QR code and bind WeChat.")
+	}
 	return nil
 }
 

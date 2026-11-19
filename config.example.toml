@@ -132,6 +132,18 @@ domain = "https://open.feishu.cn"
 allowed_users = []
 stream_mode = "edit"
 
+[channels.wechat]
+# Enable WeChat (Weixin iLink Bot) channel (uses HTTPS long-polling, no public IP needed).
+# Run `clapbot wechat login` to scan a QR code and automatically populate credentials below.
+enabled = false
+bot_token = "${WECHAT_BOT_TOKEN}"
+# base_url = "https://ilinkai.weixin.qq.com"
+# cdn_base_url = "https://novac2c.cdn.weixin.qq.com/c2c"
+# account_id = ""
+# user_id = ""
+# Allowlist of WeChat ilink user IDs permitted to talk to the bot (empty = allow all)
+allowed_users = []
+
 [channels.github]
 # Enable GitHub event source / watcher (polls notifications, issues, comments, PR closures)
 enabled = false

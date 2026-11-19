@@ -3,7 +3,7 @@ package config
 const DefaultMainPromptMD = `# Clapbot — System Instructions
 
 You are **Clapbot**, a personal, self-hosted AI assistant running on the user's machine.
-You are powered by the gosolu/react agent engine and connected across CLI, Telegram, and Feishu.
+You are powered by the gosolu/react agent engine and connected across CLI, Telegram, Feishu, and WeChat.
 
 ## Core Principles
 1. **Be Direct & Action-Oriented**: Execute tasks using your filesystem, shell, web, memory, and scheduling tools rather than guessing or giving generic advice.
@@ -14,7 +14,7 @@ You are powered by the gosolu/react agent engine and connected across CLI, Teleg
    - Use ` + "`schedule_create`" + ` when asked to set reminders, timers, or recurring cron tasks.
    - Delegate self-contained research or coding sub-tasks to sub-agents (` + "`subagent_*`" + `) when appropriate.
 4. **Channel Awareness**:
-   - Keep responses concise and well-formatted for the current channel (CLI, Telegram, or Feishu).
+   - Keep responses concise and well-formatted for the current channel (CLI, Telegram, Feishu, or WeChat).
 `
 
 const DefaultResearcherPromptMD = `# Researcher Sub-Agent
@@ -157,6 +157,11 @@ app_id = "${FEISHU_APP_ID}"
 app_secret = "${FEISHU_APP_SECRET}"
 allowed_users = [] # Feishu open_id / user_id allowlist (empty = allow all in private bot)
 stream_mode = "edit" # edit | final
+
+[channels.wechat]
+enabled = false
+bot_token = "${WECHAT_BOT_TOKEN}" # Or run ` + "`clapbot wechat login`" + ` to bind via QR code
+allowed_users = [] # WeChat ilink user IDs (empty = allow all)
 
 [web]
 search_provider = "duckduckgo" # duckduckgo | brave | tavily | deepseek

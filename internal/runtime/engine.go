@@ -389,6 +389,14 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 					UnlistedUnaddressed: superagent.CellIgnore,
 				},
 			},
+			"wechat": {
+				Allowed: cfg.Channels.Wechat.AllowedUsers,
+				Default: superagent.Admission{
+					ListedUnaddressed:   superagent.CellInferred,
+					UnlistedAddressed:   superagent.CellIgnore,
+					UnlistedUnaddressed: superagent.CellIgnore,
+				},
+			},
 			"github": {
 				Allowed: cfg.Channels.GitHub.AllowedUsers,
 				Bots:    cfg.Channels.GitHub.Bots,

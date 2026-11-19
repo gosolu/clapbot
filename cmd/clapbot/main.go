@@ -18,6 +18,7 @@ import (
 	"github.com/gosolu/clapbot/internal/channels/feishu"
 	"github.com/gosolu/clapbot/internal/channels/github"
 	"github.com/gosolu/clapbot/internal/channels/telegram"
+	"github.com/gosolu/clapbot/internal/channels/wechat"
 	"github.com/gosolu/clapbot/internal/cli"
 	"github.com/gosolu/clapbot/internal/config"
 	"github.com/gosolu/clapbot/internal/gateway"
@@ -60,6 +61,8 @@ func run(args []string) error {
 		return runServe(args)
 	case "onboard", "init", "quickstart":
 		return runOnboard(args)
+	case "wechat":
+		return runWechat(args)
 	case "service":
 		return runService(args)
 	case "status":
@@ -75,8 +78,9 @@ func printUsage() {
 Usage:
   clapbot [chat] [flags]            Interactive terminal REPL (attaches to Gateway if running)
   clapbot run -m "<prompt>" [flags] Execute a single prompt and print the response
-  clapbot serve [flags]             Start the Gateway daemon, Scheduler, Telegram, and Feishu channels
+  clapbot serve [flags]             Start the Gateway daemon, Scheduler, Telegram, Feishu, and WeChat channels
   clapbot onboard [flags]           Interactive setup wizard for providers and chat channels
+  clapbot wechat login [flags]      Bind a WeChat bot via interactive QR-code login
   clapbot status [flags]            Show configuration, gateway, and service status
   clapbot service <action>          Manage background service: install | uninstall | start | stop | status | logs
 
@@ -215,12 +219,15 @@ func runServe(args []string) error {
 	}
 	defer cleanup()
 
-	// Register Telegram, Feishu, and GitHub channels
+	// Register Telegram, Feishu, WeChat, and GitHub channels
 	if cfg.Channels.Telegram.Enabled {
 		eng.Bus().RegisterChannel(telegram.New(cfg.Channels.Telegram, cfg.Layout.UploadsDir(), eng))
 	}
 	if cfg.Channels.Feishu.Enabled {
 		eng.Bus().RegisterChannel(feishu.New(cfg.Channels.Feishu, cfg.Layout.UploadsDir(), eng))
+	}
+	if cfg.Channels.Wechat.Enabled {
+		eng.Bus().RegisterChannel(wechat.New(cfg.Channels.Wechat, cfg.Layout.UploadsDir(), cfg.Layout.StateDir(), eng))
 	}
 	if cfg.Channels.GitHub.Enabled {
 		eng.Bus().RegisterChannel(github.New(cfg.Channels.GitHub, eng))
@@ -257,6 +264,76 @@ func runOnboard(args []string) error {
 		return err
 	}
 	return cli.RunOnboarding(*homeDir)
+}
+
+func runWechat(args []string) error {
+	action := "login"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = args[0]
+		args = args[1:]
+	}
+	switch action {
+	case "login":
+		fs := flag.NewFlagSet("wechat login", flag.ContinueOnError)
+		homeDir := fs.String("home", "", "Clapbot home directory")
+		otherOwner := fs.Bool("other-owner", false, "Use real-name authorization flow for binding another owner's WeChat")
+		routeTag := fs.String("route-tag", "", "Optional SKRouteTag for WeChat iLink routing")
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		cfg, err := config.Load(*homeDir)
+		if err != nil {
+			return err
+		}
+		tag := strings.TrimSpace(*routeTag)
+		if tag == "" {
+			tag = cfg.Channels.Wechat.RouteTag
+		}
+		var localTokens []string
+		if tok := strings.TrimSpace(cfg.Channels.Wechat.BotToken); tok != "" {
+			localTokens = append(localTokens, tok)
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		res, err := wechat.RunQRLogin(ctx, wechat.QRLoginOptions{
+			BaseURL:     cfg.Channels.Wechat.BaseURL,
+			RouteTag:    tag,
+			LocalTokens: localTokens,
+			OtherOwner:  *otherOwner,
+		})
+		if err != nil {
+			return err
+		}
+		if res.AlreadyConnected {
+			fmt.Println("✔ WeChat bot is already bound.")
+			return nil
+		}
+		if !res.Connected {
+			return fmt.Errorf("wechat login did not complete: %s", res.Message)
+		}
+
+		cfg.Channels.Wechat.Enabled = true
+		cfg.Channels.Wechat.BotToken = res.BotToken
+		cfg.Channels.Wechat.AccountID = res.AccountID
+		cfg.Channels.Wechat.BaseURL = res.BaseURL
+		cfg.Channels.Wechat.UserID = res.UserID
+		if tag != "" {
+			cfg.Channels.Wechat.RouteTag = tag
+		}
+		if err := config.Save(cfg); err != nil {
+			return err
+		}
+		fmt.Printf("✔ Connected WeChat bot (account: %s) and saved credentials to %s\n", res.AccountID, cfg.ConfigPath())
+		fmt.Println("Start Clapbot with `clapbot serve` to begin receiving WeChat messages.")
+		return nil
+	default:
+		return fmt.Errorf("unknown wechat action %q (expected login)", action)
+	}
 }
 
 func runStatus(args []string) error {
@@ -298,6 +375,11 @@ func runStatus(args []string) error {
 	fmt.Printf("Gateway Address:   %s (reachable: %v)\n", cfg.GatewayAddr, alive)
 	fmt.Printf("Telegram Enabled:  %v\n", cfg.Channels.Telegram.Enabled)
 	fmt.Printf("Feishu Enabled:    %v\n", cfg.Channels.Feishu.Enabled)
+	if cfg.Channels.Wechat.AccountID != "" {
+		fmt.Printf("WeChat Enabled:    %v (account: %s)\n", cfg.Channels.Wechat.Enabled, cfg.Channels.Wechat.AccountID)
+	} else {
+		fmt.Printf("WeChat Enabled:    %v\n", cfg.Channels.Wechat.Enabled)
+	}
 	fmt.Printf("OS Service:        %s\n", svc.Status())
 	return nil
 }
