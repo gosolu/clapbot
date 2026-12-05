@@ -23,14 +23,22 @@ type Option func(*config)
 
 type config struct {
 	baseDir     string
+	baseDirFunc func(context.Context) string
 	maxFileSize int64
 	timeout     time.Duration
 	workDir     string
+	workDirFunc func(context.Context) string
 }
 
 // WithBaseDir confines file operations to paths within dir.
 func WithBaseDir(dir string) Option {
 	return func(c *config) { c.baseDir = dir }
+}
+
+// WithBaseDirFunc dynamically resolves the allowed base directory per call from ctx.
+// When fn returns an empty string, the static base directory from WithBaseDir is used.
+func WithBaseDirFunc(fn func(context.Context) string) Option {
+	return func(c *config) { c.baseDirFunc = fn }
 }
 
 // WithMaxFileSize sets maximum file read size (default 512KB).
@@ -46,6 +54,30 @@ func WithTimeout(d time.Duration) Option {
 // WithWorkDir sets working directory for command execution.
 func WithWorkDir(dir string) Option {
 	return func(c *config) { c.workDir = dir }
+}
+
+// WithWorkDirFunc dynamically resolves the working directory per call from ctx.
+// When fn returns an empty string, the static working directory from WithWorkDir is used.
+func WithWorkDirFunc(fn func(context.Context) string) Option {
+	return func(c *config) { c.workDirFunc = fn }
+}
+
+func (c config) resolveBaseDir(ctx context.Context) string {
+	if c.baseDirFunc != nil {
+		if dir := c.baseDirFunc(ctx); dir != "" {
+			return dir
+		}
+	}
+	return c.baseDir
+}
+
+func (c config) resolveWorkDir(ctx context.Context) string {
+	if c.workDirFunc != nil {
+		if dir := c.workDirFunc(ctx); dir != "" {
+			return dir
+		}
+	}
+	return c.workDir
 }
 
 func parseOpts(opts []Option) config {
@@ -121,7 +153,7 @@ func ReadFile(opts ...Option) react.Tool {
 		"read_file",
 		"Read the entire contents of a file at the given path.",
 		func(ctx context.Context, in readFileInput) (string, error) {
-			target, err := resolvePath(cfg.baseDir, in.Path)
+			target, err := resolvePath(cfg.resolveBaseDir(ctx), in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -164,7 +196,7 @@ func WriteFile(opts ...Option) react.Tool {
 		"write_file",
 		"Write text content to a file. Overwrites existing files and creates parent directories if needed.",
 		func(ctx context.Context, in writeFileInput) (string, error) {
-			target, err := resolvePath(cfg.baseDir, in.Path)
+			target, err := resolvePath(cfg.resolveBaseDir(ctx), in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -193,7 +225,7 @@ func EditFile(opts ...Option) react.Tool {
 		"edit_file",
 		"Perform a surgical search-and-replace of an exact text chunk in a file. old_string must appear exactly once.",
 		func(ctx context.Context, in editFileInput) (string, error) {
-			target, err := resolvePath(cfg.baseDir, in.Path)
+			target, err := resolvePath(cfg.resolveBaseDir(ctx), in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -248,7 +280,7 @@ func ListDir(opts ...Option) react.Tool {
 			if p == "" {
 				p = "."
 			}
-			target, err := resolvePath(cfg.baseDir, p)
+			target, err := resolvePath(cfg.resolveBaseDir(ctx), p)
 			if err != nil {
 				return "", err
 			}
@@ -301,8 +333,8 @@ func Shell(opts ...Option) react.Tool {
 			defer cancel()
 
 			cmd := exec.CommandContext(cctx, shell, "-c", in.Command)
-			if cfg.workDir != "" {
-				cmd.Dir = cfg.workDir
+			if workDir := cfg.resolveWorkDir(ctx); workDir != "" {
+				cmd.Dir = workDir
 			}
 			var outBuf, errBuf bytes.Buffer
 			cmd.Stdout = &outBuf
@@ -341,11 +373,15 @@ func Shell(opts ...Option) react.Tool {
 }
 
 // NewFilesystem returns standard file tools confined to baseDir.
-func NewFilesystem(baseDir string) []react.Tool {
+// Additional options (such as WithBaseDirFunc) are applied to every returned tool.
+func NewFilesystem(baseDir string, opts ...Option) []react.Tool {
+	allOpts := make([]Option, 0, len(opts)+1)
+	allOpts = append(allOpts, WithBaseDir(baseDir))
+	allOpts = append(allOpts, opts...)
 	return []react.Tool{
-		ReadFile(WithBaseDir(baseDir)),
-		WriteFile(WithBaseDir(baseDir)),
-		EditFile(WithBaseDir(baseDir)),
-		ListDir(WithBaseDir(baseDir)),
+		ReadFile(allOpts...),
+		WriteFile(allOpts...),
+		EditFile(allOpts...),
+		ListDir(allOpts...),
 	}
 }

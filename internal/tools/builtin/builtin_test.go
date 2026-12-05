@@ -125,3 +125,62 @@ func TestReadFileUTF8Truncation(t *testing.T) {
 		t.Fatalf("got %q, want %q", txt, expected)
 	}
 }
+
+func TestDynamicDirResolvers(t *testing.T) {
+	type dirKey struct{}
+
+	defaultDir := t.TempDir()
+	sessionDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(defaultDir, "note.txt"), []byte("from-default"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "note.txt"), []byte("from-session"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultDir, "secret.txt"), []byte("default-only"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolveDir := func(ctx context.Context) string {
+		dir, _ := ctx.Value(dirKey{}).(string)
+		return dir
+	}
+
+	fsTools := NewFilesystem(defaultDir, WithBaseDirFunc(resolveDir))
+	readTool := fsTools[0]
+	shellTool := Shell(WithWorkDir(defaultDir), WithWorkDirFunc(resolveDir))
+
+	// Without dynamic override, falls back to static defaultDir.
+	res, err := readTool.Call(context.Background(), json.RawMessage(`{"path":"note.txt"}`))
+	if err != nil || res.Text() != "from-default" {
+		t.Fatalf("fallback read failed: err=%v, text=%q", err, res.Text())
+	}
+
+	// With dynamic override, reads from sessionDir and blocks escaping to defaultDir.
+	sessCtx := context.WithValue(context.Background(), dirKey{}, sessionDir)
+	res, err = readTool.Call(sessCtx, json.RawMessage(`{"path":"note.txt"}`))
+	if err != nil || res.Text() != "from-session" {
+		t.Fatalf("session read failed: err=%v, text=%q", err, res.Text())
+	}
+	if _, err := readTool.Call(sessCtx, json.RawMessage(`{"path":"`+filepath.Join(defaultDir, "secret.txt")+`"}`)); err == nil {
+		t.Fatal("expected read outside dynamic sessionDir to fail")
+	}
+
+	// Shell runs in dynamic workDir when provided.
+	res, err = shellTool.Call(sessCtx, json.RawMessage(`{"command":"pwd"}`))
+	if err != nil {
+		t.Fatalf("shell pwd failed: %v", err)
+	}
+	gotWD, err := filepath.EvalSymlinks(strings.TrimSpace(res.Text()))
+	if err != nil {
+		gotWD = strings.TrimSpace(res.Text())
+	}
+	wantWD, err := filepath.EvalSymlinks(sessionDir)
+	if err != nil {
+		wantWD = sessionDir
+	}
+	if gotWD != wantWD {
+		t.Fatalf("shell workDir = %q, want %q", gotWD, wantWD)
+	}
+}

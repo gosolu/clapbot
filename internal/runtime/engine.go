@@ -472,14 +472,30 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 	return eng, nil
 }
 
+func workspaceFromRunContext(ctx context.Context) string {
+	if rc := react.RunContextFrom(ctx); rc != nil {
+		if ws, ok := rc.Get(cron.ContextKeyWorkspace); ok {
+			if wsStr, ok := ws.(string); ok {
+				return wsStr
+			}
+		}
+	}
+	return ""
+}
+
 func buildToolsForSpec(cfg *config.Config, spec *agents.Spec, mem *memory.Manager, sched *cron.Scheduler, bus *Bus, isMain bool) []react.Tool {
 	ws := spec.Workspace
 	if ws == "" {
 		ws = cfg.Workspace()
 	}
 	var out []react.Tool
-	out = append(out, builtin.NewFilesystem(ws)...)
-	out = append(out, builtin.Shell(builtin.WithWorkDir(ws)))
+	if isMain {
+		out = append(out, builtin.NewFilesystem(ws, builtin.WithBaseDirFunc(workspaceFromRunContext))...)
+		out = append(out, builtin.Shell(builtin.WithWorkDir(ws), builtin.WithWorkDirFunc(workspaceFromRunContext)))
+	} else {
+		out = append(out, builtin.NewFilesystem(ws)...)
+		out = append(out, builtin.Shell(builtin.WithWorkDir(ws)))
+	}
 	if mem != nil {
 		out = append(out, mem.Tools()...)
 	}
@@ -718,13 +734,8 @@ func (e *Engine) StreamTurn(ctx context.Context, req TurnRequest) iter.Seq2[reac
 		)
 		e.setTurnMeta(sess.ID, req)
 
-		wsTools := append([]react.Tool{}, builtin.NewFilesystem(sess.WorkspaceDir)...)
-		wsTools = append(wsTools, builtin.Shell(builtin.WithWorkDir(sess.WorkspaceDir)))
-		wsTools = filterTools(wsTools, e.defaultSpec.Tools)
-
 		runOpts := []react.RunOption{
 			react.WithRunModel(sess.Profile),
-			react.WithRunTools(wsTools...),
 		}
 		if len(req.Parts) > 0 {
 			runOpts = append(runOpts, react.WithInputParts(req.Parts...))
@@ -770,13 +781,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (*react.Result, C
 	}
 
 	e.setTurnMeta(sess.ID, req)
-	wsTools := append([]react.Tool{}, builtin.NewFilesystem(sess.WorkspaceDir)...)
-	wsTools = append(wsTools, builtin.Shell(builtin.WithWorkDir(sess.WorkspaceDir)))
-	wsTools = filterTools(wsTools, e.defaultSpec.Tools)
 
 	runOpts := []react.RunOption{
 		react.WithRunModel(sess.Profile),
-		react.WithRunTools(wsTools...),
 		react.WithEventHandler(func(ev react.Event) {
 			e.bus.Publish(TurnEvent{
 				SessionID: sess.ID,

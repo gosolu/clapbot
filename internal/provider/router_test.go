@@ -150,3 +150,81 @@ func TestBuildProviderGemini(t *testing.T) {
 		t.Fatalf("unexpected describe info: %+v", desc)
 	}
 }
+
+func TestBuildProviderAllTypes(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      config.ProfileConfig
+		wantName string
+		wantErr  bool
+	}{
+		{
+			name:     "openai default",
+			cfg:      config.ProfileConfig{Provider: "openai", APIKey: "k"},
+			wantName: "openai",
+		},
+		{
+			name:     "empty defaults to openai",
+			cfg:      config.ProfileConfig{APIKey: "k"},
+			wantName: "openai",
+		},
+		{
+			name:     "openai responses wire api",
+			cfg:      config.ProfileConfig{Provider: "openai", APIKey: "k", WireAPI: "responses"},
+			wantName: "openai",
+		},
+		{
+			name:     "anthropic",
+			cfg:      config.ProfileConfig{Provider: "anthropic", APIKey: "k"},
+			wantName: "anthropic",
+		},
+		{
+			name:     "deepseek",
+			cfg:      config.ProfileConfig{Provider: "deepseek", APIKey: "k"},
+			wantName: "deepseek",
+		},
+		{
+			name:     "deepseek responses wire api",
+			cfg:      config.ProfileConfig{Provider: "deepseek", APIKey: "k", WireAPI: "responses"},
+			wantName: "deepseek",
+		},
+		{
+			name:     "opencode",
+			cfg:      config.ProfileConfig{Provider: "opencode", APIKey: "k"},
+			wantName: "opencode-go",
+		},
+		{
+			name:     "opencode responses wire api",
+			cfg:      config.ProfileConfig{Provider: "opencode", APIKey: "k", WireAPI: "responses"},
+			wantName: "opencode-go",
+		},
+		{
+			name:     "mock",
+			cfg:      config.ProfileConfig{Provider: "mock"},
+			wantName: "mock",
+		},
+		{
+			name:    "unsupported provider",
+			cfg:     config.ProfileConfig{Provider: "unknown-provider"},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := buildProvider(tt.cfg)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for provider %q, got nil", tt.cfg.Provider)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildProvider(%+v): %v", tt.cfg, err)
+			}
+			if p.Name() != tt.wantName {
+				t.Fatalf("provider name = %q, want %q", p.Name(), tt.wantName)
+			}
+		})
+	}
+}

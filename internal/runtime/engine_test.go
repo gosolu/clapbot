@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -476,5 +477,88 @@ scope = "shared"
 	sys2 := capProv.systems[1]
 	if !strings.Contains(sys2, "ANALYST_PROMPT_V2") || !strings.Contains(sys2, "ANALYST_SOUL_V2") {
 		t.Fatalf("expected live prompt/soul reload in second turn:\n%s", sys2)
+	}
+}
+
+func TestEnginePerSessionWorkspaceScoping(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	sessionWS := t.TempDir()
+
+	cfg, err := config.Load(tmp)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Workspace(), "target.txt"), []byte("default-ws"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionWS, "target.txt"), []byte("session-ws"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	router, err := provider.NewRouter(cfg)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	mockProv := mock.New(
+		mock.ToolCalls("", mock.Call("read_file", map[string]any{"path": "target.txt"})),
+		mock.Text("done run"),
+		mock.ToolCalls("", mock.Call("read_file", map[string]any{"path": "target.txt"})),
+		mock.Text("done stream"),
+	)
+	router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, mockProv)
+
+	eng, err := NewEngine(cfg, nil, st, router)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	// Verify RunTurn reads from sessionWS (not default workspace) and does not hit duplicate tool errors.
+	res, _, err := eng.RunTurn(ctx, TurnRequest{
+		SessionID:        "ws_session",
+		Channel:          "cli",
+		Input:            "read target.txt",
+		DefaultWorkspace: sessionWS,
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res.Output != "done run" {
+		t.Fatalf("RunTurn output = %q, want %q", res.Output, "done run")
+	}
+
+	var sawSessionContent bool
+	for _, m := range res.Messages {
+		if m.Role == react.RoleTool && m.Name == "read_file" && m.Text() == "session-ws" {
+			sawSessionContent = true
+		}
+	}
+	if !sawSessionContent {
+		t.Fatalf("expected read_file to read from session workspace, got messages: %+v", res.Messages)
+	}
+
+	// Verify StreamTurn also succeeds cleanly with sessionWS.
+	var streamOut string
+	for ev, err := range eng.StreamTurn(ctx, TurnRequest{
+		SessionID: "ws_session",
+		Channel:   "cli",
+		Input:     "read target.txt again",
+	}) {
+		if err != nil {
+			t.Fatalf("StreamTurn error: %v", err)
+		}
+		if ev.Type == react.EventRunEnd && ev.Result != nil {
+			streamOut = ev.Result.Output
+		}
+	}
+	if streamOut != "done stream" {
+		t.Fatalf("StreamTurn output = %q, want %q", streamOut, "done stream")
 	}
 }

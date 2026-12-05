@@ -65,19 +65,18 @@ func buildProvider(pcfg config.ProfileConfig) (react.Provider, error) {
 
 	switch strings.ToLower(strings.TrimSpace(pcfg.Provider)) {
 	case "openai", "":
-		return openai.New(openai.Config{
+		return openai.New(rprovider.Config{
 			APIKey:  pcfg.APIKey,
 			BaseURL: pcfg.BaseURL,
 			APIType: apiType,
 		}), nil
 	case "anthropic":
-		return anthropic.New(anthropic.Config{
-			APIKey:      pcfg.APIKey,
-			BaseURL:     pcfg.BaseURL,
-			PromptCache: true,
+		return anthropic.New(rprovider.Config{
+			APIKey:  pcfg.APIKey,
+			BaseURL: pcfg.BaseURL,
 		}), nil
 	case "deepseek":
-		return deepseek.New(deepseek.Config{
+		return deepseek.New(rprovider.Config{
 			APIKey:  pcfg.APIKey,
 			BaseURL: pcfg.BaseURL,
 			APIType: apiType,
@@ -90,7 +89,7 @@ func buildProvider(pcfg config.ProfileConfig) (react.Provider, error) {
 				apiKey = os.Getenv("GOOGLE_API_KEY")
 			}
 		}
-		gCfg := gemini.Config{
+		gCfg := rprovider.Config{
 			APIKey:  apiKey,
 			BaseURL: pcfg.BaseURL,
 		}
@@ -99,16 +98,10 @@ func buildProvider(pcfg config.ProfileConfig) (react.Provider, error) {
 		}
 		return gemini.New(gCfg), nil
 	case "opencode":
-		return opencode.New(opencode.Config{
+		return opencode.New(rprovider.Config{
 			APIKey:  pcfg.APIKey,
 			BaseURL: pcfg.BaseURL,
 			APIType: apiType,
-			SessionIDFunc: func(ctx context.Context, _ *react.Request) string {
-				if rc := react.RunContextFrom(ctx); rc != nil && rc.SessionID != "" {
-					return rc.SessionID
-				}
-				return ""
-			},
 		}), nil
 	case "mock":
 		return mock.New(mock.Text("(mock response)")), nil
