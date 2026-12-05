@@ -1,5 +1,8 @@
 # 👏 Clapbot
 
+[![CI](https://github.com/gosolu/clapbot/actions/workflows/ci.yml/badge.svg)](https://github.com/gosolu/clapbot/actions/workflows/ci.yml)
+[![Release](https://github.com/gosolu/clapbot/actions/workflows/release.yml/badge.svg)](https://github.com/gosolu/clapbot/actions/workflows/release.yml)
+
 A self-hosted, single-binary personal AI assistant and multi-channel agent gateway written in Go (`CGO_ENABLED=0`), built on top of [`github.com/gosolu/react`](https://github.com/gosolu/react).
 
 Inspired by **OpenClaw**, **Nanobot**, and **ZeroClaw**.
