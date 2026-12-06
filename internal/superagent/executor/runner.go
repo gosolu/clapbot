@@ -1,12 +1,14 @@
 package executor
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -15,6 +17,15 @@ import (
 	"github.com/gosolu/react"
 	"github.com/gosolu/xslog"
 )
+
+// DefaultWorkerPrompt is the static-first system prompt shared by all super-agent workers.
+// Per-ticket metadata is kept out of the system prompt so concurrent workers share the
+// static system + tool catalog KV cache prefix.
+const DefaultWorkerPrompt = `You are a Clapbot worker agent executing an assigned repository ticket.
+
+Distinguish completed work from an incomplete draft.
+Call worker_report when you reach a checkpoint, need a human decision, or finish.
+Use worker_reply only to communicate directly with the requester when appropriate.`
 
 // WorkerRunner manages concurrent worker sessions, per-ticket directories, and execution slots.
 type WorkerRunner struct {
@@ -26,6 +37,7 @@ type WorkerRunner struct {
 	workRoot   string
 	prepareCmd string
 	maxSlots   int
+	middleware []react.ToolMiddleware
 
 	mu          sync.Mutex
 	activeSlots map[string]context.CancelFunc
@@ -41,6 +53,7 @@ type Config struct {
 	WorkRoot   string
 	PrepareCmd string
 	MaxSlots   int
+	Middleware []react.ToolMiddleware
 }
 
 // NewWorkerRunner creates an active WorkerRunner instance.
@@ -61,6 +74,7 @@ func NewWorkerRunner(cfg Config) *WorkerRunner {
 		workRoot:    cfg.WorkRoot,
 		prepareCmd:  cfg.PrepareCmd,
 		maxSlots:    cfg.MaxSlots,
+		middleware:  slices.Clone(cfg.Middleware),
 		activeSlots: map[string]context.CancelFunc{},
 	}
 }
@@ -178,23 +192,31 @@ func (w *WorkerRunner) HandleLaunch(ctx context.Context, p superagent.LaunchPayl
 	})
 
 	var promptBuilder strings.Builder
+	promptBuilder.WriteString(fmt.Sprintf("### Ticket Context\n- Ticket ID: `%s`\n- Name: `%s`\n- Title: %s\n- Directory: `%s`\n- Requester: %s\n",
+		ticket.ID, ticket.Name, ticket.Title, ticketDir, ticket.Mandate.Requester.Label()))
+	if len(ticket.Mandate.MatchedRules) > 0 {
+		promptBuilder.WriteString(fmt.Sprintf("- Matched Rules: %s\n", strings.Join(ticket.Mandate.MatchedRules, ", ")))
+	}
+	if ticket.Note != "" {
+		promptBuilder.WriteString(fmt.Sprintf("- Routing Note: %s\n", ticket.Note))
+	}
+	promptBuilder.WriteString("\n")
 	if p.Recovery {
 		promptBuilder.WriteString("[Recovery Note: The system restarted. Please verify your workspace directory and local git status before repeating external actions.]\n\n")
 	}
-	promptBuilder.WriteString(fmt.Sprintf("You are working on Ticket %s (%s).\n", ticket.Name, ticket.Title))
-	if ticket.Note != "" {
-		promptBuilder.WriteString(fmt.Sprintf("Routing note: %s\n", ticket.Note))
-	}
 	for _, in := range inputs {
 		if in.Text != "" {
-			promptBuilder.WriteString(fmt.Sprintf("\nInput: %s\n", in.Text))
+			promptBuilder.WriteString(fmt.Sprintf("Input: %s\n\n", in.Text))
 		}
 	}
 
-	// Build scoped tools for this ticket session.
+	// Build scoped tools in deterministic UTF-8 order for KV cache stability across workers and recoveries.
 	wsTools := append([]react.Tool{}, builtin.NewFilesystem(ticketDir)...)
 	wsTools = append(wsTools, builtin.Shell(builtin.WithWorkDir(ticketDir)))
 	wsTools = append(wsTools, NewWorkerTools(w.eng)...)
+	slices.SortFunc(wsTools, func(a, b react.Tool) int {
+		return cmp.Compare(a.Spec().Name, b.Spec().Name)
+	})
 
 	sessionID := "worker-" + ticket.ID
 	runOpts := []react.RunOption{
@@ -206,7 +228,7 @@ func (w *WorkerRunner) HandleLaunch(ctx context.Context, p superagent.LaunchPayl
 		slog.String("ticket_id", ticket.ID),
 	)
 
-	// Ensure run context carries superagent keys.
+	// Ensure run context carries superagent keys and keep req.System static across all workers.
 	hooks := react.Hooks{
 		OnRunStart: func(ctx context.Context, rc *react.RunContext) error {
 			rc.Set(ContextKeyTicketID, ticket.ID)
@@ -215,30 +237,27 @@ func (w *WorkerRunner) HandleLaunch(ctx context.Context, p superagent.LaunchPayl
 			return nil
 		},
 		BeforeModel: func(ctx context.Context, rc *react.RunContext, req *react.Request) error {
-			var dyn strings.Builder
-			dyn.WriteString(fmt.Sprintf("### Ticket Context\n- Ticket ID: `%s`\n- Directory: `%s`\n- Requester: %s\n", ticket.ID, ticketDir, ticket.Mandate.Requester.Label()))
-			if len(ticket.Mandate.MatchedRules) > 0 {
-				dyn.WriteString(fmt.Sprintf("- Matched Rules: %s\n", strings.Join(ticket.Mandate.MatchedRules, ", ")))
-			}
-			dyn.WriteString("\nDistinguish completed work from an incomplete draft. Call worker_report when you reach a checkpoint, need a human decision, or finish.")
-			if strings.TrimSpace(req.System) != "" {
-				req.System = dyn.String() + "\n\n---\n\n" + req.System
-			} else {
-				req.System = dyn.String()
-			}
+			slices.SortFunc(req.Tools, func(a, b react.ToolSpec) int {
+				return cmp.Compare(a.Name, b.Name)
+			})
 			return nil
 		},
 	}
 
-	// Create or run worker turn via agent.
-	workerAgent, err := react.New(
+	// Create or run worker turn via agent with static-first system prompt.
+	workerOpts := []react.Option{
 		react.WithName("worker"),
 		react.WithProvider(w.provider),
 		react.WithModel(w.model),
 		react.WithStore(w.store),
+		react.WithSystemPrompt(DefaultWorkerPrompt),
 		react.WithHooks(hooks),
 		react.WithMaxTurns(20),
-	)
+	}
+	if len(w.middleware) > 0 {
+		workerOpts = append(workerOpts, react.WithToolMiddleware(w.middleware...))
+	}
+	workerAgent, err := react.New(workerOpts...)
 	if err != nil {
 		return fmt.Errorf("create worker agent: %w", err)
 	}

@@ -25,7 +25,15 @@ type Config struct {
 	Web            WebConfig                  `toml:"web"`
 	Mode           string                     `toml:"mode,omitempty"` // chat | superagent (default: chat)
 	SuperAgent     SuperAgentConfig           `toml:"superagent,omitempty"`
+	PromptCache    PromptCacheConfig          `toml:"prompt_cache,omitempty"`
 	MCPServers     map[string]MCPServerConfig `toml:"mcp_servers"`
+}
+
+// PromptCacheConfig tunes prompt prefix stability, clock throttling, output spilling, and compaction.
+type PromptCacheConfig struct {
+	TimeRefreshMinutes int    `toml:"time_refresh_minutes,omitempty"` // default: 10 (<=0 uses 10)
+	SpillMaxBytes      int    `toml:"spill_max_bytes,omitempty"`      // default: 50000 (~12.5K tokens); <0 disables
+	CompactionProfile  string `toml:"compaction_profile,omitempty"`   // empty = reuse active session profile for KV cache hit
 }
 
 // SuperAgentConfig configures Clapbot's proactive super-agent mode.
@@ -50,11 +58,12 @@ func (c *Config) IsSuperAgent() bool {
 
 // ProfileConfig defines a named LLM provider and model profile.
 type ProfileConfig struct {
-	Provider string `toml:"provider"` // openai | anthropic | deepseek | gemini | opencode | mock
-	Model    string `toml:"model"`
-	APIKey   string `toml:"api_key"`
-	BaseURL  string `toml:"base_url,omitempty"`
-	WireAPI  string `toml:"wire_api,omitempty"` // chat | responses
+	Provider      string `toml:"provider"` // openai | anthropic | deepseek | gemini | opencode | mock
+	Model         string `toml:"model"`
+	APIKey        string `toml:"api_key"`
+	BaseURL       string `toml:"base_url,omitempty"`
+	WireAPI       string `toml:"wire_api,omitempty"`       // chat | responses
+	ContextBudget int    `toml:"context_budget,omitempty"` // optional per-profile compaction budget override
 }
 
 // PermissionsConfig defines tool permission policies.
@@ -329,6 +338,12 @@ func Load(homeDir string) (*Config, error) {
 	}
 	if cfg.Channels.GitHub.PollSeconds <= 0 {
 		cfg.Channels.GitHub.PollSeconds = 60
+	}
+	if cfg.PromptCache.TimeRefreshMinutes <= 0 {
+		cfg.PromptCache.TimeRefreshMinutes = 10
+	}
+	if cfg.PromptCache.SpillMaxBytes == 0 {
+		cfg.PromptCache.SpillMaxBytes = 50000
 	}
 
 	if cfg.Paths.Workspace != "" {

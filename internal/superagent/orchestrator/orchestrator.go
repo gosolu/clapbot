@@ -1,10 +1,12 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/gosolu/clapbot/internal/superagent"
@@ -52,6 +54,9 @@ func New(cfg Config) (*Orchestrator, error) {
 	}
 
 	tools := NewOrchestratorTools(cfg.Engine)
+	slices.SortFunc(tools, func(a, b react.Tool) int {
+		return cmp.Compare(a.Spec().Name, b.Spec().Name)
+	})
 	ag, err := react.New(
 		react.WithName("orchestrator"),
 		react.WithProvider(cfg.Provider),

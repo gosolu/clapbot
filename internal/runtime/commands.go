@@ -12,6 +12,7 @@ import (
 
 	"github.com/gosolu/clapbot/internal/config"
 	"github.com/gosolu/clapbot/internal/superagent"
+	"github.com/gosolu/react"
 )
 
 // CommandResult represents the outcome of a slash command.
@@ -341,10 +342,32 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 			agentDir = def.Dir
 			memScope = def.Memory.Scope
 		}
+		usageLine := ""
+		if sess.Usage != nil && sess.Usage.ModelCalls > 0 {
+			prov := sess.Usage.Provider
+			if prov == "" {
+				prov = pcfg.Provider
+			}
+			u := react.Usage{
+				InputTokens:      sess.Usage.InputTokens,
+				OutputTokens:     sess.Usage.OutputTokens,
+				CacheReadTokens:  sess.Usage.CacheReadTokens,
+				CacheWriteTokens: sess.Usage.CacheWriteTokens,
+			}
+			denom := CacheHitDenominator(prov, u)
+			hitPct := FormatCacheHitPercent(sess.Usage.CacheReadTokens, denom)
+			usageLine = fmt.Sprintf("\n- Usage: %s in / %s out (%d calls) | Cache Hit: %s (%s read)",
+				formatIntCommas(sess.Usage.InputTokens),
+				formatIntCommas(sess.Usage.OutputTokens),
+				sess.Usage.ModelCalls,
+				hitPct,
+				formatIntCommas(sess.Usage.CacheReadTokens),
+			)
+		}
 		return CommandResult{
 			Handled: true,
-			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d",
-				agentName, agentDir, memScope, sess.ID, sess.MessageCount, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.agent.Skills())),
+			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d%s",
+				agentName, agentDir, memScope, sess.ID, sess.MessageCount, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.agent.Skills()), usageLine),
 		}, nil
 
 	case "/policy":

@@ -1,10 +1,12 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/gosolu/clapbot/internal/config"
@@ -29,8 +31,17 @@ func (p *Plugin) Name() string {
 }
 
 // Init implements react.Plugin.
+// Servers and their tools are registered in deterministic UTF-8 order so the
+// model-visible tool schema prefix stays byte-identical across restarts.
 func (p *Plugin) Init(ctx context.Context, r react.Registrar) error {
-	for srvName, srvCfg := range p.servers {
+	serverNames := make([]string, 0, len(p.servers))
+	for srvName := range p.servers {
+		serverNames = append(serverNames, srvName)
+	}
+	slices.Sort(serverNames)
+
+	for _, srvName := range serverNames {
+		srvCfg := p.servers[srvName]
 		if strings.TrimSpace(srvCfg.Command) == "" && strings.TrimSpace(srvCfg.URL) == "" {
 			continue
 		}
@@ -46,6 +57,9 @@ func (p *Plugin) Init(ctx context.Context, r react.Registrar) error {
 			slog.WarnContext(ctx, "failed to list tools from MCP server", "server", srvName, "error", err)
 			continue
 		}
+		slices.SortFunc(tools, func(a, b ToolDef) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
 		for _, td := range tools {
 			c := client
 			origName := td.Name

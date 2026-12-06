@@ -118,81 +118,14 @@ func (m *Manager) SyncIndex(ctx context.Context) error {
 	return nil
 }
 
-// ComposeSystemContext assembles the dynamic system prompt context in strict order:
-// prompt.md -> SOUL.md -> USER.md -> MEMORY.md -> topic/daily names -> workspace file -> runtime context.
+// ComposeSystemContext assembles the static-first system prompt context in strict order:
+// prompt.md -> SOUL.md -> USER.md -> MEMORY.md -> topic/daily names -> workspace file.
+// Volatile runtime metadata and clocks are excluded from the system prompt for KV cache stability;
+// use RenderRuntimeContext and RenderTimeContext for tail-appended <system-reminder> messages.
 // It is nil-safe on m (used when an agent configures memory.scope = "none").
-func (m *Manager) ComposeSystemContext(promptFile, soulFile, userFile, workspaceDir, channel, sessionID, agentName, fallbackPrompt string) string {
-	if m != nil {
-		m.mu.RLock()
-		defer m.mu.RUnlock()
-	}
-
-	var sections []string
-
-	if promptFile != "" {
-		if b, err := os.ReadFile(promptFile); err == nil && strings.TrimSpace(string(b)) != "" {
-			sections = append(sections, strings.TrimSpace(string(b)))
-		} else if strings.TrimSpace(fallbackPrompt) != "" {
-			sections = append(sections, strings.TrimSpace(fallbackPrompt))
-		}
-	} else if strings.TrimSpace(fallbackPrompt) != "" {
-		sections = append(sections, strings.TrimSpace(fallbackPrompt))
-	}
-
-	if soulFile != "" {
-		if b, err := os.ReadFile(soulFile); err == nil && strings.TrimSpace(string(b)) != "" {
-			sections = append(sections, strings.TrimSpace(string(b)))
-		}
-	}
-
-	resolvedUser := userFile
-	if resolvedUser == "" && m != nil {
-		resolvedUser = m.userFile
-	}
-	if resolvedUser != "" {
-		if b, err := os.ReadFile(resolvedUser); err == nil && strings.TrimSpace(string(b)) != "" {
-			sections = append(sections, strings.TrimSpace(string(b)))
-		}
-	}
-
-	if m != nil && m.root != "" {
-		if b, err := os.ReadFile(filepath.Join(m.root, "MEMORY.md")); err == nil && strings.TrimSpace(string(b)) != "" {
-			sections = append(sections, strings.TrimSpace(string(b)))
-		}
-
-		if topics := listMarkdownStems(filepath.Join(m.root, "topics")); len(topics) > 0 {
-			sections = append(sections, fmt.Sprintf("## Available Memory Topics (`memory_read`)\n%s", strings.Join(topics, ", ")))
-		}
-
-		if dailies := listRecentDailyNames(filepath.Join(m.root, "daily"), 7); len(dailies) > 0 {
-			sections = append(sections, fmt.Sprintf("## Recent Daily Notes (`memory_read` / `memory_save target=DAILY`)\n%s", strings.Join(dailies, ", ")))
-		}
-	}
-
-	if workspaceDir != "" {
-		for _, wf := range []string{"CLAPBOT.md", "AGENTS.md"} {
-			p := filepath.Join(workspaceDir, wf)
-			if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
-				sections = append(sections, fmt.Sprintf("## Workspace Instructions (%s)\n%s", wf, strings.TrimSpace(string(b))))
-				break
-			}
-		}
-	}
-
-	var envLines []string
-	envLines = append(envLines, "## Runtime Context")
-	if agentName != "" {
-		envLines = append(envLines, fmt.Sprintf("- Agent: %s", agentName))
-	}
-	envLines = append(envLines,
-		fmt.Sprintf("- Current Time: %s", time.Now().Format(time.RFC3339)),
-		fmt.Sprintf("- Active Workspace: %s", workspaceDir),
-		fmt.Sprintf("- Channel: %s", channel),
-		fmt.Sprintf("- Session ID: %s", sessionID),
-	)
-	sections = append(sections, strings.Join(envLines, "\n"))
-
-	return strings.Join(sections, "\n\n---\n\n")
+func (m *Manager) ComposeSystemContext(promptFile, soulFile, userFile, workspaceDir, _, _, _, fallbackPrompt string) string {
+	sections := m.SnapshotSystemSections(promptFile, soulFile, userFile, workspaceDir, fallbackPrompt, "")
+	return RenderSections(sections)
 }
 
 func listMarkdownStems(dir string) []string {

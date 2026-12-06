@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
+	neturl "net/url"
 	"os"
 	"sort"
 	"strings"
@@ -167,7 +169,7 @@ func (r *Router) Name() string {
 	return "clapbot-router"
 }
 
-func (r *Router) resolve(req *react.Request) (react.Provider, *react.Request, error) {
+func (r *Router) resolve(ctx context.Context, req *react.Request) (react.Provider, *react.Request, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -177,34 +179,159 @@ func (r *Router) resolve(req *react.Request) (react.Provider, *react.Request, er
 	}
 
 	if entry, ok := r.entries[target]; ok {
-		cloned := *req
-		cloned.Model = entry.cfg.Model
-		return entry.provider, &cloned, nil
+		return entry.provider, prepareRoutedRequest(ctx, req, entry.cfg, true), nil
 	}
 
 	// Fallback to default profile's provider with req.Model preserved if set.
 	if entry, ok := r.entries[r.defaultProfile]; ok {
-		cloned := *req
-		if cloned.Model == "" {
-			cloned.Model = entry.cfg.Model
-		}
-		return entry.provider, &cloned, nil
+		return entry.provider, prepareRoutedRequest(ctx, req, entry.cfg, false), nil
 	}
 
 	// Pick any available profile if default is missing.
 	for _, entry := range r.entries {
-		cloned := *req
-		if cloned.Model == "" {
-			cloned.Model = entry.cfg.Model
-		}
-		return entry.provider, &cloned, nil
+		return entry.provider, prepareRoutedRequest(ctx, req, entry.cfg, false), nil
 	}
 	return nil, nil, fmt.Errorf("no model profiles configured")
 }
 
+func prepareRoutedRequest(ctx context.Context, req *react.Request, pcfg config.ProfileConfig, overrideModel bool) *react.Request {
+	cloned := *req
+	if overrideModel || cloned.Model == "" {
+		cloned.Model = pcfg.Model
+	}
+	cloned.Messages = MergeConsecutiveUserMessages(cloned.Messages)
+	applyProviderCacheControls(ctx, &cloned, pcfg)
+	return &cloned
+}
+
+// MergeConsecutiveUserMessages deterministically merges adjacent RoleUser messages
+// into a single RoleUser message without mutating msgs. This preserves append-only
+// KV prefix stability while satisfying strict user/assistant alternation required
+// by reasoning models such as deepseek-reasoner.
+func MergeConsecutiveUserMessages(msgs []react.Message) []react.Message {
+	if len(msgs) <= 1 {
+		return msgs
+	}
+	needsMerge := false
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i].Role == react.RoleUser && msgs[i-1].Role == react.RoleUser {
+			needsMerge = true
+			break
+		}
+	}
+	if !needsMerge {
+		return msgs
+	}
+
+	out := make([]react.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if len(out) > 0 && m.Role == react.RoleUser && out[len(out)-1].Role == react.RoleUser {
+			out[len(out)-1] = combineUserMessages(out[len(out)-1], m)
+			continue
+		}
+		out = append(out, m.Clone())
+	}
+	return out
+}
+
+func combineUserMessages(a, b react.Message) react.Message {
+	// Fast path: both messages contain only text parts -> merge into a single text part separated by "\n\n".
+	if isTextOnlyParts(a.Content) && isTextOnlyParts(b.Content) {
+		ta := a.Text()
+		tb := b.Text()
+		switch {
+		case ta == "":
+			return react.UserText(tb)
+		case tb == "":
+			return react.UserText(ta)
+		default:
+			return react.UserText(ta + "\n\n" + tb)
+		}
+	}
+
+	parts := make([]react.Part, 0, len(a.Content)+len(b.Content)+1)
+	for _, p := range a.Content {
+		if p.Data != nil {
+			p.Data = append([]byte(nil), p.Data...)
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) > 0 && len(b.Content) > 0 {
+		// Merge boundary text parts with "\n\n" when both sides are text to keep content clean.
+		if parts[len(parts)-1].Type == react.PartText && b.Content[0].Type == react.PartText {
+			parts[len(parts)-1].Text = parts[len(parts)-1].Text + "\n\n" + b.Content[0].Text
+			for _, p := range b.Content[1:] {
+				if p.Data != nil {
+					p.Data = append([]byte(nil), p.Data...)
+				}
+				parts = append(parts, p)
+			}
+			return react.Message{Role: react.RoleUser, Content: parts}
+		}
+	}
+	for _, p := range b.Content {
+		if p.Data != nil {
+			p.Data = append([]byte(nil), p.Data...)
+		}
+		parts = append(parts, p)
+	}
+	return react.Message{Role: react.RoleUser, Content: parts}
+}
+
+func isTextOnlyParts(parts []react.Part) bool {
+	for _, p := range parts {
+		if p.Type != react.PartText {
+			return false
+		}
+	}
+	return true
+}
+
+func applyProviderCacheControls(ctx context.Context, req *react.Request, pcfg config.ProfileConfig) {
+	prov := strings.ToLower(strings.TrimSpace(pcfg.Provider))
+	switch prov {
+	case "anthropic":
+		if req.System != "" && (req.Extra == nil || req.Extra["system"] == nil) {
+			extra := cloneExtra(req.Extra)
+			extra["system"] = []map[string]any{{
+				"type":          "text",
+				"text":          req.System,
+				"cache_control": map[string]string{"type": "ephemeral"},
+			}}
+			req.Extra = extra
+		}
+	case "openai", "":
+		if isOfficialOpenAIBaseURL(pcfg.BaseURL) && (req.Extra == nil || req.Extra["prompt_cache_key"] == nil) {
+			if rc := react.RunContextFrom(ctx); rc != nil && strings.TrimSpace(rc.SessionID) != "" {
+				extra := cloneExtra(req.Extra)
+				extra["prompt_cache_key"] = "clapbot:" + rc.SessionID
+				req.Extra = extra
+			}
+		}
+	}
+}
+
+func cloneExtra(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src)+1)
+	maps.Copy(out, src)
+	return out
+}
+
+func isOfficialOpenAIBaseURL(baseURL string) bool {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return true
+	}
+	u, err := neturl.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "api.openai.com")
+}
+
 // Generate implements react.Provider.
 func (r *Router) Generate(ctx context.Context, req *react.Request) (*react.Response, error) {
-	p, routedReq, err := r.resolve(req)
+	p, routedReq, err := r.resolve(ctx, req)
 	if err != nil {
 		slog.ErrorContext(ctx, "router resolve error", "target", req.Model, "error", err)
 		return nil, err
@@ -219,7 +346,7 @@ func (r *Router) Generate(ctx context.Context, req *react.Request) (*react.Respo
 
 // Stream implements react.Provider.
 func (r *Router) Stream(ctx context.Context, req *react.Request) iter.Seq2[react.StreamEvent, error] {
-	p, routedReq, err := r.resolve(req)
+	p, routedReq, err := r.resolve(ctx, req)
 	if err != nil {
 		slog.ErrorContext(ctx, "router resolve error", "target", req.Model, "error", err)
 		return func(yield func(react.StreamEvent, error) bool) {

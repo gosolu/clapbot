@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -53,6 +54,18 @@ type AgentInfo struct {
 	SkillCount  int    `json:"skill_count"`
 }
 
+const (
+	contextKeyPinnedSystem     = "clapbot.pinned_system"
+	contextKeySubagentReminder = "clapbot.subagent_reminder"
+	contextKeyProfile          = "clapbot.profile"
+)
+
+type turnState struct {
+	req          TurnRequest
+	pinnedSystem string
+	profile      string
+}
+
 // Engine is the central Clapbot runtime wrapping gosolu/react.Agent, SQLiteStore, Memory, Scheduler, and Bus.
 type Engine struct {
 	cfg         *config.Config
@@ -65,14 +78,15 @@ type Engine struct {
 	scheduler   *cron.Scheduler
 	bus         *Bus
 	agent       *react.Agent
-	summarizer  *react.ContextSummarizer
+	compactor   *CacheAwareContextManager
+	promptCoord *PromptCoordinator
 
 	saEngine *superagent.Engine
 	saPolicy *superagent.DynamicPolicyProvider
 	saPasses *superagent.Passes
 
 	turnMetaMu sync.RWMutex
-	turnMeta   map[string]TurnRequest
+	turnMeta   map[string]turnState
 }
 
 // NewEngine constructs and initializes the Clapbot runtime Engine.
@@ -128,20 +142,76 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		router:      router,
 		memory:      memoryFor(defaultSpec),
 		bus:         bus,
-		turnMeta:    map[string]TurnRequest{},
+		turnMeta:    map[string]turnState{},
 	}
 
 	eng.scheduler = cron.NewScheduler(st, eng.onScheduledTrigger)
 
-	sumModel := cfg.DefaultProfile
-	if router.HasProfile("fast") {
-		sumModel = "fast"
+	mainProfile := defaultSpec.EffectiveProfile(cfg.DefaultProfile)
+	mainFallback := fmt.Sprintf("You are %s, a personal AI assistant powered by gosolu/react. %s", defaultSpec.Name, defaultSpec.Description)
+
+	timeRefresh := time.Duration(cfg.PromptCache.TimeRefreshMinutes) * time.Minute
+	eng.promptCoord = NewPromptCoordinator(PromptCoordinatorConfig{
+		Store:          st,
+		Memory:         eng.memory,
+		PromptFile:     defaultSpec.Prompt,
+		SoulFile:       defaultSpec.Soul,
+		UserFile:       cfg.Layout.UserFile(),
+		AgentName:      defaultSpec.Name,
+		FallbackPrompt: mainFallback,
+		SkillsCatalogFunc: func() string {
+			if eng.agent != nil {
+				return eng.agent.SystemPrompt()
+			}
+			return ""
+		},
+		TimeRefreshInterval: timeRefresh,
+	})
+
+	eng.compactor = &CacheAwareContextManager{
+		Provider:          router,
+		DefaultModel:      mainProfile,
+		CompactionProfile: cfg.PromptCache.CompactionProfile,
+		RecentRatio:       0.5,
+		MaxSummaryTokens:  1024,
+		ResolveContext: func(ctx context.Context, sessionID string) CompactionContext {
+			profile := eng.defaultProfile()
+			ws := eng.defaultWorkspace()
+			if sessionID != "" && eng.store != nil {
+				if sess, err := eng.store.GetSession(ctx, sessionID); err == nil && sess != nil {
+					if sess.Profile != "" {
+						profile = sess.Profile
+					}
+					if sess.WorkspaceDir != "" {
+						ws = sess.WorkspaceDir
+					}
+				}
+			}
+			budget := eng.cfg.ContextBudget
+			if pcfg, ok := eng.router.Describe(profile); ok && pcfg.ContextBudget > 0 {
+				budget = pcfg.ContextBudget
+			}
+			var tools []react.ToolSpec
+			if eng.agent != nil {
+				tools = SortToolSpecs(eng.agent.Tools())
+			}
+			return CompactionContext{
+				Model:        profile,
+				PinnedSystem: eng.promptCoord.PinnedSystem(ctx, sessionID, ws),
+				Tools:        tools,
+				Budget:       budget,
+			}
+		},
+		OnCompacted: func(ctx context.Context, sessionID string) {
+			if eng.store != nil && sessionID != "" {
+				_ = eng.store.MarkPromptNeedsRebuild(ctx, sessionID)
+			}
+		},
 	}
-	eng.summarizer = &react.ContextSummarizer{
-		Provider:    router,
-		Model:       sumModel,
-		RecentRatio: 0.5,
-		MaxTokens:   1024,
+
+	var spillMW react.ToolMiddleware
+	if cfg.PromptCache.SpillMaxBytes > 0 {
+		spillMW = SpillMiddleware(cfg.Layout.SpillsDir(), cfg.PromptCache.SpillMaxBytes, "read_file")
 	}
 
 	baseSkillSources := []react.SkillSource{
@@ -179,19 +249,43 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		}
 		saFallback := fmt.Sprintf("You are %s, a specialized sub-agent of Clapbot. %s", saSpec.Name, saSpec.Description)
 
-		subTools := filterTools(buildToolsForSpec(cfg, saSpec, saMem, nil, nil, false), saSpec.Tools)
+		subTools := SortTools(filterTools(buildToolsForSpec(cfg, saSpec, saMem, nil, nil, false), saSpec.Tools))
 		subSkillSources := filterSkillSources(baseSkillSources, saSpec.Skills)
 
 		specCopy := saSpec
 		wsCopy := saWS
 		memCopy := saMem
+		var subAgentRef *react.Agent
 		subHooks := react.Hooks{
+			OnRunStart: func(ctx context.Context, rc *react.RunContext) error {
+				skillsCat := ""
+				if subAgentRef != nil {
+					skillsCat = subAgentRef.SystemPrompt()
+				}
+				sections := memCopy.SnapshotSystemSections(specCopy.Prompt, specCopy.Soul, cfg.Layout.UserFile(), wsCopy, saFallback, skillsCat)
+				rc.Set(contextKeyPinnedSystem, memory.RenderSections(sections))
+				rtText, _ := memory.RenderRuntimeContext(specCopy.Name, wsCopy, "subagent", rc.RunID)
+				rc.Set(contextKeySubagentReminder, wrapSystemReminder(rtText, memory.RenderTimeContext(time.Now())))
+				return nil
+			},
 			BeforeModel: func(ctx context.Context, rc *react.RunContext, req *react.Request) error {
-				dyn := memCopy.ComposeSystemContext(specCopy.Prompt, specCopy.Soul, cfg.Layout.UserFile(), wsCopy, "subagent", rc.SessionID, specCopy.Name, saFallback)
-				if strings.TrimSpace(req.System) != "" {
-					req.System = dyn + "\n\n---\n\n" + req.System
-				} else {
-					req.System = dyn
+				if pinned, ok := rc.Get(contextKeyPinnedSystem); ok {
+					if s, ok := pinned.(string); ok {
+						req.System = s
+					}
+				}
+				req.Tools = SortToolSpecs(req.Tools)
+				// Deterministically prepend the run's frozen runtime/time reminder to Messages[0]
+				// so req.System stays globally static across subagent runs while turns 1..N of a
+				// single subagent run remain exact append-extensions of one another.
+				if rem, ok := rc.Get(contextKeySubagentReminder); ok {
+					if remStr, ok := rem.(string); ok && remStr != "" && len(req.Messages) > 0 && req.Messages[0].Role == react.RoleUser {
+						msgs := slices.Clone(req.Messages)
+						first := msgs[0].Clone()
+						first.Content = append([]react.Part{react.TextPart(remStr + "\n\n")}, first.Content...)
+						msgs[0] = first
+						req.Messages = msgs
+					}
 				}
 				return nil
 			},
@@ -211,7 +305,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			},
 		}
 
-		subAgent, err := react.New(
+		subOpts := []react.Option{
 			react.WithName(saSpec.Name),
 			react.WithProvider(router),
 			react.WithModel(saProfile),
@@ -220,10 +314,15 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			react.WithPermission(saPolicy, react.AlwaysApprove()),
 			react.WithHooks(subHooks),
 			react.WithMaxTurns(saSpec.MaxTurns),
-		)
+		}
+		if spillMW != nil {
+			subOpts = append(subOpts, react.WithToolMiddleware(spillMW))
+		}
+		subAgent, err := react.New(subOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("create subagent %q: %w", saSpec.Name, err)
 		}
+		subAgentRef = subAgent
 		subagentTools = append(subagentTools, subAgent.AsTool("subagent_"+saSpec.Name, saSpec.Description))
 		infoByName[saSpec.Name] = AgentInfo{
 			Name:        saSpec.Name,
@@ -239,25 +338,37 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 
 	mainTools := buildToolsForSpec(cfg, defaultSpec, eng.memory, eng.scheduler, bus, true)
 	mainTools = append(mainTools, subagentTools...)
-	mainTools = filterTools(mainTools, defaultSpec.Tools)
+	mainTools = SortTools(filterTools(mainTools, defaultSpec.Tools))
 	mainSkillSources := filterSkillSources(baseSkillSources, defaultSpec.Skills)
 	mainPolicy := permissionPolicyFor(cfg.Permissions, defaultSpec.Permissions)
-	mainProfile := defaultSpec.EffectiveProfile(cfg.DefaultProfile)
-	mainFallback := fmt.Sprintf("You are %s, a personal AI assistant powered by gosolu/react. %s", defaultSpec.Name, defaultSpec.Description)
 
 	hooks := react.Hooks{
 		OnRunStart: func(ctx context.Context, rc *react.RunContext) error {
-			meta := eng.getTurnMeta(rc.SessionID)
+			ts := eng.getTurnState(rc.SessionID)
+			meta := ts.req
 			ws := meta.DefaultWorkspace
-			if sess, _ := eng.store.GetSession(ctx, rc.SessionID); sess != nil && sess.WorkspaceDir != "" {
-				ws = sess.WorkspaceDir
+			profile := ts.profile
+			if sess, _ := eng.store.GetSession(ctx, rc.SessionID); sess != nil {
+				if sess.WorkspaceDir != "" {
+					ws = sess.WorkspaceDir
+				}
+				if profile == "" && sess.Profile != "" {
+					profile = sess.Profile
+				}
 			}
 			if ws == "" {
 				ws = eng.defaultWorkspace()
 			}
+			if profile == "" {
+				profile = eng.defaultProfile()
+			}
 			rc.Set(cron.ContextKeyWorkspace, ws)
 			rc.Set(cron.ContextKeyChannel, meta.Channel)
 			rc.Set(cron.ContextKeyChatID, meta.ChatID)
+			rc.Set(contextKeyProfile, profile)
+			if ts.pinnedSystem != "" {
+				rc.Set(contextKeyPinnedSystem, ts.pinnedSystem)
+			}
 			slog.InfoContext(ctx, "run start", "agent", defaultSpec.Name, "session_id", rc.SessionID, "channel", meta.Channel, "workspace", ws)
 			return nil
 		},
@@ -269,28 +380,52 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			}
 		},
 		BeforeModel: func(ctx context.Context, rc *react.RunContext, req *react.Request) error {
-			ws, _ := rc.Get(cron.ContextKeyWorkspace)
-			ch, _ := rc.Get(cron.ContextKeyChannel)
-			wsStr, _ := ws.(string)
-			chStr, _ := ch.(string)
-			if wsStr == "" {
-				wsStr = eng.defaultWorkspace()
-			}
-			if chStr == "" {
-				chStr = "cli"
-			}
-			dyn := eng.memory.ComposeSystemContext(defaultSpec.Prompt, defaultSpec.Soul, cfg.Layout.UserFile(), wsStr, chStr, rc.SessionID, defaultSpec.Name, mainFallback)
-			if strings.TrimSpace(req.System) != "" {
-				req.System = dyn + "\n\n---\n\n" + req.System
+			// Use the session's byte-identical pinned node-0 system prompt (zero disk I/O, zero wall clock).
+			if pinned, ok := rc.Get(contextKeyPinnedSystem); ok {
+				if s, ok := pinned.(string); ok && s != "" {
+					req.System = s
+				}
 			} else {
-				req.System = dyn
+				ws, _ := rc.Get(cron.ContextKeyWorkspace)
+				wsStr, _ := ws.(string)
+				if wsStr == "" {
+					wsStr = eng.defaultWorkspace()
+				}
+				req.System = eng.promptCoord.PinnedSystem(ctx, rc.SessionID, wsStr)
 			}
+			req.Tools = SortToolSpecs(req.Tools)
 			slog.InfoContext(ctx, "model request", "agent", defaultSpec.Name, "session_id", rc.SessionID, "model", req.Model, "messages", len(req.Messages), "tools", len(req.Tools))
 			return nil
 		},
 		AfterModel: func(ctx context.Context, rc *react.RunContext, resp *react.Response) error {
 			if resp != nil {
-				slog.InfoContext(ctx, "model response", "session_id", rc.SessionID, "stop_reason", string(resp.StopReason), "input_tokens", resp.Usage.InputTokens, "output_tokens", resp.Usage.OutputTokens, "tool_calls", len(resp.Message.ToolCalls))
+				profile := eng.defaultProfile()
+				if p, ok := rc.Get(contextKeyProfile); ok {
+					if ps, ok := p.(string); ok && ps != "" {
+						profile = ps
+					}
+				}
+				provName := ""
+				if pcfg, ok := eng.router.Describe(profile); ok {
+					provName = pcfg.Provider
+				}
+				if eng.store != nil && rc.SessionID != "" {
+					if err := eng.store.AddSessionUsage(ctx, rc.SessionID, provName, resp.Usage); err != nil {
+						slog.WarnContext(ctx, "failed to record session usage", "session_id", rc.SessionID, "error", err)
+					}
+				}
+				denom := CacheHitDenominator(provName, resp.Usage)
+				hitPct := FormatCacheHitPercent(resp.Usage.CacheReadTokens, denom)
+				slog.InfoContext(ctx, "model response",
+					"session_id", rc.SessionID,
+					"stop_reason", string(resp.StopReason),
+					"input_tokens", resp.Usage.InputTokens,
+					"output_tokens", resp.Usage.OutputTokens,
+					"cache_read_tokens", resp.Usage.CacheReadTokens,
+					"cache_write_tokens", resp.Usage.CacheWriteTokens,
+					"cache_hit_pct", hitPct,
+					"tool_calls", len(resp.Message.ToolCalls),
+				)
 			}
 			return nil
 		},
@@ -328,6 +463,9 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		},
 		PostCompact: func(ctx context.Context, rc *react.RunContext, beforeCount, afterCount int) {
 			slog.InfoContext(ctx, "compaction completed", "session_id", rc.SessionID, "before", beforeCount, "after", afterCount)
+			if afterCount < beforeCount && eng.store != nil && rc.SessionID != "" {
+				_ = eng.store.MarkPromptNeedsRebuild(ctx, rc.SessionID)
+			}
 		},
 	}
 
@@ -336,13 +474,16 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		react.WithProvider(router),
 		react.WithModel(mainProfile),
 		react.WithStore(st),
-		react.WithContextManager(eng.summarizer, cfg.ContextBudget),
+		react.WithContextManager(eng.compactor, cfg.ContextBudget),
 		react.WithPersistCompaction(),
 		react.WithPermission(mainPolicy, react.AlwaysApprove()),
 		react.WithTools(mainTools...),
 		react.WithSkillSources(mainSkillSources...),
 		react.WithHooks(hooks),
 		react.WithMaxTurns(defaultSpec.MaxTurns),
+	}
+	if spillMW != nil {
+		agentOpts = append(agentOpts, react.WithToolMiddleware(spillMW))
 	}
 	if len(cfg.MCPServers) > 0 {
 		agentOpts = append(agentOpts, react.WithPlugins(mcp.NewPlugin(cfg.MCPServers)))
@@ -434,6 +575,10 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		eng.saEngine = saEng
 		eng.saPolicy = saPolicy
 
+		var workerMW []react.ToolMiddleware
+		if spillMW != nil {
+			workerMW = append(workerMW, spillMW)
+		}
 		workerRunner := executor.NewWorkerRunner(executor.Config{
 			Engine:     saEng,
 			Repos:      st,
@@ -443,6 +588,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			WorkRoot:   cfg.Layout.WorkDir(),
 			PrepareCmd: cfg.SuperAgent.PrepareCommand,
 			MaxSlots:   cfg.SuperAgent.MaxSlots,
+			Middleware: workerMW,
 		})
 
 		orch, err := orchestrator.New(orchestrator.Config{
@@ -669,13 +815,24 @@ func (e *Engine) SuperAgent() *superagent.Engine {
 	return e.saEngine
 }
 
-func (e *Engine) setTurnMeta(sessionID string, req TurnRequest) {
-	e.turnMetaMu.Lock()
-	defer e.turnMetaMu.Unlock()
-	e.turnMeta[sessionID] = req
+// SetClock overrides the prompt coordinator's clock (primarily for deterministic testing).
+func (e *Engine) SetClock(fn func() time.Time) {
+	if e.promptCoord != nil {
+		e.promptCoord.SetClock(fn)
+	}
 }
 
-func (e *Engine) getTurnMeta(sessionID string) TurnRequest {
+func (e *Engine) setTurnState(sessionID string, req TurnRequest, pinnedSystem, profile string) {
+	e.turnMetaMu.Lock()
+	defer e.turnMetaMu.Unlock()
+	e.turnMeta[sessionID] = turnState{
+		req:          req,
+		pinnedSystem: pinnedSystem,
+		profile:      profile,
+	}
+}
+
+func (e *Engine) getTurnState(sessionID string) turnState {
 	e.turnMetaMu.RLock()
 	defer e.turnMetaMu.RUnlock()
 	return e.turnMeta[sessionID]
@@ -732,7 +889,17 @@ func (e *Engine) StreamTurn(ctx context.Context, req TurnRequest) iter.Seq2[reac
 			slog.String("session_id", sess.ID),
 			slog.String("channel", req.Channel),
 		)
-		e.setTurnMeta(sess.ID, req)
+		ch := req.Channel
+		if ch == "" {
+			ch = "cli"
+		}
+		pinnedSystem, err := e.promptCoord.PrepareTurn(ctx, sess.ID, sess.WorkspaceDir, ch)
+		if err != nil {
+			slog.ErrorContext(ctx, "stream turn failed to prepare prompt state", "error", err)
+			yield(react.Event{Type: react.EventError, Err: err}, err)
+			return
+		}
+		e.setTurnState(sess.ID, req, pinnedSystem, sess.Profile)
 
 		runOpts := []react.RunOption{
 			react.WithRunModel(sess.Profile),
@@ -780,7 +947,16 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (*react.Result, C
 		return nil, cmdRes, nil
 	}
 
-	e.setTurnMeta(sess.ID, req)
+	ch := req.Channel
+	if ch == "" {
+		ch = "cli"
+	}
+	pinnedSystem, err := e.promptCoord.PrepareTurn(ctx, sess.ID, sess.WorkspaceDir, ch)
+	if err != nil {
+		slog.ErrorContext(ctx, "run turn failed to prepare prompt state", "error", err)
+		return nil, CommandResult{}, err
+	}
+	e.setTurnState(sess.ID, req, pinnedSystem, sess.Profile)
 
 	runOpts := []react.RunOption{
 		react.WithRunModel(sess.Profile),
@@ -804,7 +980,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (*react.Result, C
 	return res, CommandResult{}, err
 }
 
-// CompactSession forces an immediate LLM-based compaction of a session's message history.
+// CompactSession forces an immediate prefix-reusing LLM compaction of a session's message history.
 func (e *Engine) CompactSession(ctx context.Context, sessionID string) (bool, int, int, error) {
 	msgs, err := e.store.Load(ctx, sessionID)
 	if err != nil {
@@ -815,9 +991,9 @@ func (e *Engine) CompactSession(ctx context.Context, sessionID string) (bool, in
 	if before <= 4 {
 		return false, before, before, nil
 	}
-	compacted, err := e.summarizer.Fit(ctx, "", msgs, 1)
+	compacted, err := e.compactor.ForceCompact(ctx, sessionID, msgs)
 	if err != nil {
-		slog.ErrorContext(ctx, "summarizer error during compaction", "session_id", sessionID, "error", err)
+		slog.ErrorContext(ctx, "compaction summarizer error", "session_id", sessionID, "error", err)
 		return false, before, before, err
 	}
 	if len(compacted) >= before {

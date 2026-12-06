@@ -32,7 +32,8 @@ func TestMemoryManagerAndTools(t *testing.T) {
 	soulFile := cfg.Layout.AgentSoul("main")
 	mgr := New(cfg.Layout.MemoryDir(), cfg.Layout.UserFile(), soulFile, "memory/", st)
 
-	// Verify ComposeSystemContext order: prompt.md -> SOUL.md -> USER.md -> MEMORY.md -> workspace
+	// Verify ComposeSystemContext static-first order: prompt.md -> SOUL.md -> USER.md -> MEMORY.md -> workspace
+	// and verify volatile runtime metadata / wall-clock timestamps are NOT inside the system prompt.
 	if err := os.WriteFile(soulFile, []byte("# Additive Soul"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -41,8 +42,36 @@ func TestMemoryManagerAndTools(t *testing.T) {
 	sIdx := strings.Index(sysCtx, "# Additive Soul")
 	uIdx := strings.Index(sysCtx, "# USER.md")
 	mIdx := strings.Index(sysCtx, "# MEMORY.md")
-	if pIdx < 0 || sIdx <= pIdx || uIdx <= sIdx || mIdx <= uIdx || !strings.Contains(sysCtx, "Runtime Context") {
+	if pIdx < 0 || sIdx <= pIdx || uIdx <= sIdx || mIdx <= uIdx {
 		t.Fatalf("unexpected ComposeSystemContext ordering: p=%d s=%d u=%d m=%d\n%s", pIdx, sIdx, uIdx, mIdx, sysCtx)
+	}
+	if strings.Contains(sysCtx, "Runtime Context") || strings.Contains(sysCtx, "Current Time") {
+		t.Fatalf("volatile Runtime Context / Current Time must NOT appear in static system prompt:\n%s", sysCtx)
+	}
+
+	// Verify SnapshotSystemSections places Skills before SOUL/USER/MEMORY/Workspace and DiffSections detects changes cleanly.
+	secs1 := mgr.SnapshotSystemSections(promptFile, soulFile, cfg.Layout.UserFile(), cfg.Workspace(), "", "## Skills\n- demo: Demo skill")
+	rendered1 := RenderSections(secs1)
+	skIdx := strings.Index(rendered1, "## Skills")
+	sIdx2 := strings.Index(rendered1, "# Additive Soul")
+	if skIdx < 0 || sIdx2 <= skIdx {
+		t.Fatalf("expected skills catalog before SOUL.md in static-first prompt:\n%s", rendered1)
+	}
+	digests1 := SectionDigests(secs1)
+	if delta, _ := DiffSections(digests1, secs1); delta != "" {
+		t.Fatalf("expected empty delta for unchanged sections, got: %s", delta)
+	}
+	if err := os.WriteFile(soulFile, []byte("# Updated Soul V2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	secs2 := mgr.SnapshotSystemSections(promptFile, soulFile, cfg.Layout.UserFile(), cfg.Workspace(), "", "## Skills\n- demo: Demo skill")
+	delta, _ := DiffSections(digests1, secs2)
+	if !strings.Contains(delta, "Updated Soul V2") || !strings.Contains(delta, "Updated section") {
+		t.Fatalf("expected SOUL update delta, got: %q", delta)
+	}
+	// Restore SOUL.md for subsequent assertions in this test.
+	if err := os.WriteFile(soulFile, []byte("# Additive Soul"), 0600); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify PROMPT target is rejected

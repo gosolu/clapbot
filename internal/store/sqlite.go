@@ -14,15 +14,40 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// SessionUsage tracks cumulative LLM token and prompt cache statistics for a session.
+type SessionUsage struct {
+	SessionID        string    `json:"session_id"`
+	ModelCalls       int       `json:"model_calls"`
+	InputTokens      int       `json:"input_tokens"`
+	OutputTokens     int       `json:"output_tokens"`
+	CacheReadTokens  int       `json:"cache_read_tokens"`
+	CacheWriteTokens int       `json:"cache_write_tokens"`
+	Provider         string    `json:"provider,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// SessionPromptState persists the pinned node-0 system prompt and committed
+// section/runtime/time digests for a session so KV prefix stability survives restarts.
+type SessionPromptState struct {
+	SessionID      string            `json:"session_id"`
+	PinnedSystem   string            `json:"pinned_system"`
+	SectionDigests map[string]string `json:"section_digests"`
+	RuntimeDigest  string            `json:"runtime_digest"`
+	LastTimeSentAt time.Time         `json:"last_time_sent_at"`
+	NeedsRebuild   bool              `json:"needs_rebuild"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+}
+
 // Session represents metadata for a conversation session.
 type Session struct {
-	ID           string    `json:"id"`
-	Title        string    `json:"title"`
-	WorkspaceDir string    `json:"workspace_dir"`
-	Profile      string    `json:"profile"`
-	MessageCount int       `json:"message_count"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID           string        `json:"id"`
+	Title        string        `json:"title"`
+	WorkspaceDir string        `json:"workspace_dir"`
+	Profile      string        `json:"profile"`
+	MessageCount int           `json:"message_count"`
+	Usage        *SessionUsage `json:"usage,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
+	UpdatedAt    time.Time     `json:"updated_at"`
 }
 
 // Schedule represents a recurring cron job or one-shot timer persisted in SQLite.
@@ -93,6 +118,25 @@ func (s *SQLiteStore) migrate() error {
 			created_at DATETIME NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_session_messages_sid_seq ON session_messages(session_id, seq);`,
+		`CREATE TABLE IF NOT EXISTS session_prompt_state (
+			session_id TEXT PRIMARY KEY,
+			pinned_system TEXT NOT NULL DEFAULT '',
+			section_digests_json TEXT NOT NULL DEFAULT '{}',
+			runtime_digest TEXT NOT NULL DEFAULT '',
+			last_time_sent_at DATETIME,
+			needs_rebuild INTEGER NOT NULL DEFAULT 0,
+			updated_at DATETIME NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS session_usage (
+			session_id TEXT PRIMARY KEY,
+			model_calls INTEGER NOT NULL DEFAULT 0,
+			input_tokens INTEGER NOT NULL DEFAULT 0,
+			output_tokens INTEGER NOT NULL DEFAULT 0,
+			cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+			cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+			provider TEXT NOT NULL DEFAULT '',
+			updated_at DATETIME NOT NULL
+		);`,
 		`CREATE TABLE IF NOT EXISTS channel_bindings (
 			channel TEXT NOT NULL,
 			chat_id TEXT NOT NULL,
@@ -415,18 +459,34 @@ func (s *SQLiteStore) Delete(ctx context.Context, sessionID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM session_messages WHERE session_id = ?`, sessionID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_prompt_state WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_usage WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// ClearMessages deletes all messages in a session while keeping its metadata (workspace, profile).
+// ClearMessages deletes all messages and pinned prompt state in a session while keeping its metadata (workspace, profile).
 func (s *SQLiteStore) ClearMessages(ctx context.Context, sessionID string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.db.ExecContext(ctx, `DELETE FROM session_messages WHERE session_id = ?`, sessionID)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin clear messages tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_messages WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: clear session_messages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_prompt_state WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: clear session_prompt_state: %w", err)
+	}
+	return tx.Commit()
 }
 
 // EnsureSession creates a session if it doesn't exist, or returns the existing one (filling empty defaults).
@@ -451,17 +511,38 @@ func (s *SQLiteStore) EnsureSession(ctx context.Context, sessionID, defaultWorks
 // GetSession retrieves session metadata by ID.
 func (s *SQLiteStore) GetSession(ctx context.Context, sessionID string) (*Session, error) {
 	var sess Session
+	var (
+		uCalls, uIn, uOut, uRead, uWrite sql.NullInt64
+		uProv                            sql.NullString
+		uUpdated                         sql.NullTime
+	)
 	err := s.db.QueryRowContext(ctx,
 		`SELECT s.id, s.title, s.workspace_dir, s.profile, s.created_at, s.updated_at,
-		        (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id)
-		 FROM sessions s WHERE s.id = ?`,
+		        (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id),
+		        u.model_calls, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.provider, u.updated_at
+		 FROM sessions s
+		 LEFT JOIN session_usage u ON u.session_id = s.id
+		 WHERE s.id = ?`,
 		sessionID,
-	).Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount)
+	).Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount,
+		&uCalls, &uIn, &uOut, &uRead, &uWrite, &uProv, &uUpdated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if uCalls.Valid && uCalls.Int64 > 0 {
+		sess.Usage = &SessionUsage{
+			SessionID:        sess.ID,
+			ModelCalls:       int(uCalls.Int64),
+			InputTokens:      int(uIn.Int64),
+			OutputTokens:     int(uOut.Int64),
+			CacheReadTokens:  int(uRead.Int64),
+			CacheWriteTokens: int(uWrite.Int64),
+			Provider:         uProv.String,
+			UpdatedAt:        uUpdated.Time,
+		}
 	}
 	return &sess, nil
 }
@@ -495,8 +576,10 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) ([]Session, e
 	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT s.id, s.title, s.workspace_dir, s.profile, s.created_at, s.updated_at,
-		        (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id)
+		        (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id),
+		        u.model_calls, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.provider, u.updated_at
 		 FROM sessions s
+		 LEFT JOIN session_usage u ON u.session_id = s.id
 		 ORDER BY s.updated_at DESC
 		 LIMIT ?`,
 		limit,
@@ -509,12 +592,188 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) ([]Session, e
 	var out []Session
 	for rows.Next() {
 		var sess Session
-		if err := rows.Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount); err != nil {
+		var (
+			uCalls, uIn, uOut, uRead, uWrite sql.NullInt64
+			uProv                            sql.NullString
+			uUpdated                         sql.NullTime
+		)
+		if err := rows.Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount,
+			&uCalls, &uIn, &uOut, &uRead, &uWrite, &uProv, &uUpdated); err != nil {
 			return nil, err
+		}
+		if uCalls.Valid && uCalls.Int64 > 0 {
+			sess.Usage = &SessionUsage{
+				SessionID:        sess.ID,
+				ModelCalls:       int(uCalls.Int64),
+				InputTokens:      int(uIn.Int64),
+				OutputTokens:     int(uOut.Int64),
+				CacheReadTokens:  int(uRead.Int64),
+				CacheWriteTokens: int(uWrite.Int64),
+				Provider:         uProv.String,
+				UpdatedAt:        uUpdated.Time,
+			}
 		}
 		out = append(out, sess)
 	}
 	return out, rows.Err()
+}
+
+// GetPromptState loads the persisted pinned prompt state for sessionID, or nil if none exists.
+func (s *SQLiteStore) GetPromptState(ctx context.Context, sessionID string) (*SessionPromptState, error) {
+	if sessionID == "" {
+		return nil, nil
+	}
+	var (
+		st           SessionPromptState
+		digestsJSON  string
+		lastTimeSent sql.NullTime
+		needsRebuild int
+	)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT session_id, pinned_system, section_digests_json, runtime_digest, last_time_sent_at, needs_rebuild, updated_at
+		 FROM session_prompt_state WHERE session_id = ?`,
+		sessionID,
+	).Scan(&st.SessionID, &st.PinnedSystem, &digestsJSON, &st.RuntimeDigest, &lastTimeSent, &needsRebuild, &st.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get prompt state %s: %w", sessionID, err)
+	}
+	st.NeedsRebuild = needsRebuild != 0
+	if lastTimeSent.Valid {
+		st.LastTimeSentAt = lastTimeSent.Time
+	}
+	st.SectionDigests = map[string]string{}
+	if strings.TrimSpace(digestsJSON) != "" {
+		if err := json.Unmarshal([]byte(digestsJSON), &st.SectionDigests); err != nil {
+			return nil, fmt.Errorf("store: unmarshal prompt section digests for %s: %w", sessionID, err)
+		}
+	}
+	return &st, nil
+}
+
+// SavePromptState upserts the pinned system prompt and committed digests for a session.
+func (s *SQLiteStore) SavePromptState(ctx context.Context, st SessionPromptState) error {
+	if st.SessionID == "" {
+		return nil
+	}
+	digests := st.SectionDigests
+	if digests == nil {
+		digests = map[string]string{}
+	}
+	digestsJSON, err := json.Marshal(digests)
+	if err != nil {
+		return fmt.Errorf("store: marshal prompt section digests: %w", err)
+	}
+	needsRebuild := 0
+	if st.NeedsRebuild {
+		needsRebuild = 1
+	}
+	var lastTime any
+	if !st.LastTimeSentAt.IsZero() {
+		lastTime = st.LastTimeSentAt.UTC()
+	}
+	now := time.Now().UTC()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO session_prompt_state
+		 (session_id, pinned_system, section_digests_json, runtime_digest, last_time_sent_at, needs_rebuild, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id) DO UPDATE SET
+		   pinned_system = excluded.pinned_system,
+		   section_digests_json = excluded.section_digests_json,
+		   runtime_digest = excluded.runtime_digest,
+		   last_time_sent_at = excluded.last_time_sent_at,
+		   needs_rebuild = excluded.needs_rebuild,
+		   updated_at = excluded.updated_at`,
+		st.SessionID, st.PinnedSystem, string(digestsJSON), st.RuntimeDigest, lastTime, needsRebuild, now,
+	)
+	if err != nil {
+		return fmt.Errorf("store: save prompt state %s: %w", st.SessionID, err)
+	}
+	return nil
+}
+
+// MarkPromptNeedsRebuild flags a session so its next turn consolidates latest files into a fresh node-0 system prompt.
+func (s *SQLiteStore) MarkPromptNeedsRebuild(ctx context.Context, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE session_prompt_state SET needs_rebuild = 1, updated_at = ? WHERE session_id = ?`,
+		time.Now().UTC(), sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: mark prompt rebuild %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// DeletePromptState removes persisted prompt state for a session.
+func (s *SQLiteStore) DeletePromptState(ctx context.Context, sessionID string) error {
+	if sessionID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM session_prompt_state WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return fmt.Errorf("store: delete prompt state %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// AddSessionUsage atomically accumulates a model call's token and prompt cache usage into SQLite.
+func (s *SQLiteStore) AddSessionUsage(ctx context.Context, sessionID, providerName string, u react.Usage) error {
+	if sessionID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO session_usage
+		 (session_id, model_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, provider, updated_at)
+		 VALUES (?, 1, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(session_id) DO UPDATE SET
+		   model_calls = session_usage.model_calls + 1,
+		   input_tokens = session_usage.input_tokens + excluded.input_tokens,
+		   output_tokens = session_usage.output_tokens + excluded.output_tokens,
+		   cache_read_tokens = session_usage.cache_read_tokens + excluded.cache_read_tokens,
+		   cache_write_tokens = session_usage.cache_write_tokens + excluded.cache_write_tokens,
+		   provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE session_usage.provider END,
+		   updated_at = excluded.updated_at`,
+		sessionID, u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens, providerName, now,
+	)
+	if err != nil {
+		return fmt.Errorf("store: add session usage %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// GetSessionUsage retrieves cumulative token and cache usage for sessionID, or nil if no model calls were recorded.
+func (s *SQLiteStore) GetSessionUsage(ctx context.Context, sessionID string) (*SessionUsage, error) {
+	if sessionID == "" {
+		return nil, nil
+	}
+	var u SessionUsage
+	err := s.db.QueryRowContext(ctx,
+		`SELECT session_id, model_calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, provider, updated_at
+		 FROM session_usage WHERE session_id = ?`,
+		sessionID,
+	).Scan(&u.SessionID, &u.ModelCalls, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens, &u.Provider, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get session usage %s: %w", sessionID, err)
+	}
+	return &u, nil
 }
 
 // GetBoundSession returns the active sessionID for a (channel, chatID) pair, or "" if unbound.

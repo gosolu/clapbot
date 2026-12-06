@@ -339,6 +339,7 @@ type capturingProvider struct {
 	inner    react.Provider
 	systems  []string
 	toolSets [][]string
+	messages [][]react.Message
 }
 
 func (c *capturingProvider) Name() string { return c.inner.Name() }
@@ -350,6 +351,7 @@ func (c *capturingProvider) record(req *react.Request) {
 		names = append(names, t.Name)
 	}
 	c.toolSets = append(c.toolSets, names)
+	c.messages = append(c.messages, react.CloneMessages(req.Messages))
 }
 
 func (c *capturingProvider) Generate(ctx context.Context, req *react.Request) (*react.Response, error) {
@@ -464,7 +466,8 @@ scope = "shared"
 		t.Fatalf("expected allowed tools including subagent_researcher, got: %v", capProv.toolSets[0])
 	}
 
-	// Edit prompt.md and SOUL.md on disk -> verify next turn picks them up without restart
+	// Edit prompt.md and SOUL.md on disk -> verify next turn preserves pinned node-0 req.System
+	// for KV cache stability and delivers updated sections via an appended <system-reminder> delta.
 	if err := os.WriteFile(cfg.Layout.AgentPrompt("analyst"), []byte("ANALYST_PROMPT_V2"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -475,8 +478,13 @@ scope = "shared"
 		t.Fatalf("RunTurn 2: %v", err)
 	}
 	sys2 := capProv.systems[1]
-	if !strings.Contains(sys2, "ANALYST_PROMPT_V2") || !strings.Contains(sys2, "ANALYST_SOUL_V2") {
-		t.Fatalf("expected live prompt/soul reload in second turn:\n%s", sys2)
+	if sys2 != sys1 {
+		t.Fatalf("expected pinned node-0 req.System to stay byte-identical on turn 2:\n--- sys1 ---\n%s\n--- sys2 ---\n%s", sys1, sys2)
+	}
+	msgs2 := capProv.messages[1]
+	lastMsgText := msgs2[len(msgs2)-1].Text()
+	if !strings.Contains(lastMsgText, "ANALYST_PROMPT_V2") || !strings.Contains(lastMsgText, "ANALYST_SOUL_V2") {
+		t.Fatalf("expected live prompt/soul delta in second turn message tail:\n%s", lastMsgText)
 	}
 }
 

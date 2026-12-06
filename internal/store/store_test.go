@@ -69,6 +69,49 @@ func TestSQLiteStoreCRUDAndFTS(t *testing.T) {
 	if len(isolated) != 0 {
 		t.Fatalf("expected 0 hits under different prefix, got %d", len(isolated))
 	}
+
+	// Prompt state persistence, rebuild flagging, usage accumulation, and ClearMessages cleanup.
+	ps := SessionPromptState{
+		SessionID:      "s1",
+		PinnedSystem:   "PINNED_SYSTEM_PROMPT",
+		SectionDigests: map[string]string{"prompt": "abc123"},
+		RuntimeDigest:  "rt456",
+	}
+	if err := st.SavePromptState(ctx, ps); err != nil {
+		t.Fatalf("SavePromptState: %v", err)
+	}
+	gotPS, err := st.GetPromptState(ctx, "s1")
+	if err != nil || gotPS == nil || gotPS.PinnedSystem != "PINNED_SYSTEM_PROMPT" || gotPS.SectionDigests["prompt"] != "abc123" {
+		t.Fatalf("GetPromptState mismatch: %+v (err=%v)", gotPS, err)
+	}
+	if err := st.MarkPromptNeedsRebuild(ctx, "s1"); err != nil {
+		t.Fatalf("MarkPromptNeedsRebuild: %v", err)
+	}
+	gotPS, _ = st.GetPromptState(ctx, "s1")
+	if !gotPS.NeedsRebuild {
+		t.Fatalf("expected NeedsRebuild=true")
+	}
+
+	if err := st.AddSessionUsage(ctx, "s1", "deepseek", react.Usage{InputTokens: 1000, OutputTokens: 100, CacheReadTokens: 900, CacheWriteTokens: 100}); err != nil {
+		t.Fatalf("AddSessionUsage 1: %v", err)
+	}
+	if err := st.AddSessionUsage(ctx, "s1", "deepseek", react.Usage{InputTokens: 1200, OutputTokens: 50, CacheReadTokens: 1150, CacheWriteTokens: 50}); err != nil {
+		t.Fatalf("AddSessionUsage 2: %v", err)
+	}
+	sessWithUsage, err := st.GetSession(ctx, "s1")
+	if err != nil || sessWithUsage == nil || sessWithUsage.Usage == nil {
+		t.Fatalf("expected Session.Usage populated, got %+v (err=%v)", sessWithUsage, err)
+	}
+	if sessWithUsage.Usage.ModelCalls != 2 || sessWithUsage.Usage.CacheReadTokens != 2050 || sessWithUsage.Usage.InputTokens != 2200 {
+		t.Fatalf("unexpected accumulated SessionUsage: %+v", sessWithUsage.Usage)
+	}
+
+	if err := st.ClearMessages(ctx, "s1"); err != nil {
+		t.Fatalf("ClearMessages: %v", err)
+	}
+	if clearedPS, err := st.GetPromptState(ctx, "s1"); err != nil || clearedPS != nil {
+		t.Fatalf("expected ClearMessages to clear prompt state, got %+v (err=%v)", clearedPS, err)
+	}
 }
 
 type dummyPolicyProvider struct{ p superagent.Policy }

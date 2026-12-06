@@ -56,6 +56,7 @@ func (l Layout) MemoryFile() string      { return filepath.Join(l.Home, "memory"
 func (l Layout) MemoryTopicsDir() string { return filepath.Join(l.Home, "memory", "topics") }
 func (l Layout) MemoryDailyDir() string  { return filepath.Join(l.Home, "memory", "daily") }
 func (l Layout) StateDir() string        { return filepath.Join(l.Home, "state") }
+func (l Layout) SpillsDir() string       { return filepath.Join(l.Home, "state", "spills") }
 func (l Layout) DBPath() string          { return filepath.Join(l.Home, "state", "clapbot.db") }
 func (l Layout) LogsDir() string         { return filepath.Join(l.Home, "logs") }
 func (l Layout) LogFile() string         { return filepath.Join(l.Home, "logs", "clapbot.log") }
