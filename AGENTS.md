@@ -99,7 +99,7 @@ clapbot/
 │   ├── agents/
 │   │   └── spec.go                   # Folder-based agent spec loader & validator (agents/<name>/agent.toml + prompt.md)
 │   ├── provider/
-│   │   └── router.go                 # Multi-profile react.Provider wrapper (openai, anthropic, deepseek, gemini, opencode, mock)
+│   │   └── router.go                 # Multi-profile react.Provider wrapper (openai, anthropic, deepseek, gemini, opencode, openrouter, mock) & native KV cache controls
 │   ├── store/
 │   │   ├── sqlite.go                 # SQLite react.Store + sessions, channel_bindings, and schedules tables
 │   │   └── fts.go                    # SQLite FTS5 & fallback search across memory entries and session history
@@ -107,8 +107,12 @@ clapbot/
 │   │   ├── manager.go                # Scoped memory manager (prompt.md, SOUL.md, USER.md, MEMORY.md, topics/, daily/) & FTS5 sync
 │   │   └── tools.go                  # react.Tool: memory_read, memory_save, memory_search
 │   ├── runtime/
-│   │   ├── engine.go                 # Central Engine wrapping react.Agent, sub-agents, hooks & compaction
-│   │   ├── commands.go               # Unified slash commands (/new, /reset, /sessions, /policy, /tickets, /attention, etc.)
+│   │   ├── engine.go                 # Central Engine wrapping react.Agent, sub-agents (AsTool / opt-in AsForkTool), hooks & resilience
+│   │   ├── compaction.go             # Two-tier calibrated context manager (react.ToolResultPruner + prefix-reusing CacheAwareContextManager)
+│   │   ├── resilience.go             # gosolu/react v0.2.3 resilience options (overflow recovery, loop detector, length continuation, budgets)
+│   │   ├── modes.go                  # Deterministic Plan Mode policy/helpers and forked sub-agent prefix propagation
+│   │   ├── hooks.go                  # Deterministic user shell command hooks ([hooks]: before_prompt, pre_tool, post_tool, on_run_end)
+│   │   ├── commands.go               # Unified slash commands (/new, /reset, /sessions, /plan, /policy, /tickets, /attention, etc.)
 │   │   └── bus.go                    # Channel registry, proactive message/file sender, and live TurnEvent pub/sub
 │   ├── superagent/                   # Pure-domain proactive super-agent core (dsh-superagent-prototype)
 │   │   ├── model.go                  # Trigger, Thread, Eval, Decision, Mandate, Ticket, Assignment, Report, Effect
@@ -126,7 +130,8 @@ clapbot/
 │   │   ├── executor/                 # Worker session runner, concurrency slots (+1 priority), worker tools
 │   │   └── orchestrator/             # Main routing session (Assessor), candidate cards, routing tools
 │   ├── tools/
-│   │   ├── builtin/builtin.go        # Filesystem (read_file, write_file, edit_file, list_dir) & shell tools
+│   │   ├── builtin/builtin.go        # Filesystem (read_file with ranges/spill access, write_file, edit_file with replace_all, list_dir) & hardened shell
+│   │   ├── builtin/search.go         # Pure-Go ReadOnly workspace search tools (glob with **, grep with regex/literal/context)
 │   │   ├── web/web.go                # web_fetch (HTML-to-Markdown, DeepSeek) & web_search (DuckDuckGo, Brave, Tavily, DeepSeek)
 │   │   ├── cron/scheduler.go         # Persistent cron & one-shot timer scheduler + schedule_* tools
 │   │   └── channel/channel.go        # channel_send_message & channel_send_file tools
@@ -165,4 +170,4 @@ clapbot/
 - **Adding a Bundled Skill**:
   - Create `skills/builtin/<skill-name>/SKILL.md` with valid `name` (matching the directory name) and `description` YAML frontmatter. It is embedded automatically via `//go:embed *` in `skills/builtin/skills.go`.
 - **Adding an Agent**:
-  - Create `~/.clapbot/agents/<name>/agent.toml` (`name` matching the directory name, `subagent = true` to expose as `subagent_<name>`, `[tools]` / `[skills]` filters, `[memory] scope`) and `prompt.md`. Set `default_agent = "<name>"` in `config.toml` to switch the primary assistant.
+  - Create `~/.clapbot/agents/<name>/agent.toml` (`name` matching the directory name, `subagent = true` to expose as `subagent_<name>`, optional `fork = true` to inherit the parent's warm KV prefix via `AsForkTool`, `[tools]` / `[skills]` filters, `[memory] scope`) and `prompt.md`. Set `default_agent = "<name>"` in `config.toml` to switch the primary assistant.

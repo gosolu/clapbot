@@ -231,6 +231,12 @@ func DiffSections(committed map[string]string, current []PromptSection) (string,
 // RenderRuntimeContext renders session-local environment metadata (excluding volatile clocks)
 // and returns its text along with a SHA-256 digest for diff-gated tail injection.
 func RenderRuntimeContext(agentName, workspaceDir, channel, sessionID string) (string, string) {
+	return RenderRuntimeContextWithMode(agentName, workspaceDir, channel, sessionID, "")
+}
+
+// RenderRuntimeContextWithMode renders session-local environment metadata including
+// execution mode (e.g. "plan") when active, returning text and its SHA-256 digest.
+func RenderRuntimeContextWithMode(agentName, workspaceDir, channel, sessionID, mode string) (string, string) {
 	var lines []string
 	lines = append(lines, "## Runtime Context")
 	if agentName != "" {
@@ -244,6 +250,9 @@ func RenderRuntimeContext(agentName, workspaceDir, channel, sessionID string) (s
 	}
 	if sessionID != "" {
 		lines = append(lines, fmt.Sprintf("- Session ID: %s", sessionID))
+	}
+	if strings.EqualFold(strings.TrimSpace(mode), "plan") {
+		lines = append(lines, "- Execution Mode: plan (READ-ONLY: mutating tools such as write_file, edit_file, and shell are blocked by policy; explore with read-only tools, propose a clear step-by-step plan, and ask the user to run `/plan off` to execute)")
 	}
 	text := strings.Join(lines, "\n")
 	return text, sha256Hex(text)

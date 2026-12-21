@@ -39,11 +39,13 @@ type Orchestrator struct {
 
 // Config configures the Orchestrator.
 type Config struct {
-	Engine   *superagent.Engine
-	Provider react.Provider
-	Model    string
-	Store    react.Store
-	Prompt   string
+	Engine        *superagent.Engine
+	Provider      react.Provider
+	Model         string
+	Store         react.Store
+	Prompt        string
+	ContextBudget int
+	ExtraOptions  []react.Option
 }
 
 // New creates an Orchestrator instance.
@@ -57,7 +59,7 @@ func New(cfg Config) (*Orchestrator, error) {
 	slices.SortFunc(tools, func(a, b react.Tool) int {
 		return cmp.Compare(a.Spec().Name, b.Spec().Name)
 	})
-	ag, err := react.New(
+	opts := []react.Option{
 		react.WithName("orchestrator"),
 		react.WithProvider(cfg.Provider),
 		react.WithModel(cfg.Model),
@@ -65,7 +67,23 @@ func New(cfg Config) (*Orchestrator, error) {
 		react.WithSystemPrompt(prompt),
 		react.WithTools(tools...),
 		react.WithMaxTurns(10),
-	)
+	}
+	if cfg.ContextBudget > 0 {
+		opts = append(opts,
+			react.WithContextManager(react.ToolResultPruner{
+				ThresholdBytes:     8192,
+				HeadBytes:          4096,
+				TailBytes:          1024,
+				ProtectRecentUnits: 2,
+				Fallback:           react.ContextWindow{TargetRatio: 0.7},
+			}, cfg.ContextBudget),
+			react.WithPersistCompaction(),
+		)
+	}
+	if len(cfg.ExtraOptions) > 0 {
+		opts = append(opts, cfg.ExtraOptions...)
+	}
+	ag, err := react.New(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("create orchestrator agent: %w", err)
 	}

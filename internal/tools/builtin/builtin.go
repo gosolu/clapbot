@@ -1,5 +1,5 @@
 // Package builtin provides common built-in tools for agents:
-// read_file, write_file, edit_file, list_dir, and shell.
+// read_file, write_file, edit_file, list_dir, glob, grep, and shell.
 package builtin
 
 import (
@@ -22,12 +22,13 @@ import (
 type Option func(*config)
 
 type config struct {
-	baseDir     string
-	baseDirFunc func(context.Context) string
-	maxFileSize int64
-	timeout     time.Duration
-	workDir     string
-	workDirFunc func(context.Context) string
+	baseDir       string
+	baseDirFunc   func(context.Context) string
+	extraReadDirs []string
+	maxFileSize   int64
+	timeout       time.Duration
+	workDir       string
+	workDirFunc   func(context.Context) string
 }
 
 // WithBaseDir confines file operations to paths within dir.
@@ -39,6 +40,18 @@ func WithBaseDir(dir string) Option {
 // When fn returns an empty string, the static base directory from WithBaseDir is used.
 func WithBaseDirFunc(fn func(context.Context) string) Option {
 	return func(c *config) { c.baseDirFunc = fn }
+}
+
+// WithExtraReadDirs adds additional directories permitted for read-only inspection
+// (for example ~/.clapbot/state/spills) without permitting writes outside baseDir.
+func WithExtraReadDirs(dirs ...string) Option {
+	return func(c *config) {
+		for _, d := range dirs {
+			if strings.TrimSpace(d) != "" {
+				c.extraReadDirs = append(c.extraReadDirs, d)
+			}
+		}
+	}
 }
 
 // WithMaxFileSize sets maximum file read size (default 512KB).
@@ -125,6 +138,23 @@ func resolvePath(baseDir, path string) (string, error) {
 	return target, nil
 }
 
+// resolveReadPath resolves path against baseDir first, then against any configured
+// extraReadDirs (for read-only inspection of allowed external paths such as spill files).
+func resolveReadPath(baseDir string, extraReadDirs []string, path string) (string, error) {
+	target, err := resolvePath(baseDir, path)
+	if err == nil || baseDir == "" || len(extraReadDirs) == 0 {
+		return target, err
+	}
+	if filepath.IsAbs(filepath.Clean(path)) {
+		for _, dir := range extraReadDirs {
+			if t, rerr := resolvePath(dir, path); rerr == nil {
+				return t, nil
+			}
+		}
+	}
+	return "", err
+}
+
 func evalSymlinksAncestor(p string) string {
 	if realPath, err := filepath.EvalSymlinks(p); err == nil {
 		return realPath
@@ -137,11 +167,22 @@ func evalSymlinksAncestor(p string) string {
 	return filepath.Join(realDir, filepath.Base(p))
 }
 
+const (
+	defaultReadFileLines = 500
+	maxReadFileLines     = 2000
+	defaultShellTimeout  = 60 * time.Second
+	maxShellTimeout      = 600 * time.Second
+	maxShellStreamBytes  = 2 * 1024 * 1024
+)
+
 type readFileInput struct {
-	Path string `json:"path" desc:"The path of the file to read"`
+	Path        string `json:"path" desc:"The path of the file to read"`
+	Offset      int    `json:"offset,omitempty" desc:"Optional 1-based starting line number (default 1)"`
+	Limit       int    `json:"limit,omitempty" desc:"Optional maximum number of lines to return (default 500, max 2000)"`
+	LineNumbers *bool  `json:"line_numbers,omitempty" desc:"Prefix each output line with its 1-based line number (default true)"`
 }
 
-// ReadFile returns a tool to inspect file contents. Marked ReadOnly.
+// ReadFile returns a tool to inspect file contents with optional line slicing and numbering. Marked ReadOnly.
 func ReadFile(opts ...Option) react.Tool {
 	cfg := parseOpts(opts)
 	maxSize := cfg.maxFileSize
@@ -151,9 +192,9 @@ func ReadFile(opts ...Option) react.Tool {
 
 	return react.NewTool(
 		"read_file",
-		"Read the entire contents of a file at the given path.",
+		"Read file contents at the given path, optionally sliced by 1-based line offset and limit.",
 		func(ctx context.Context, in readFileInput) (string, error) {
-			target, err := resolvePath(cfg.resolveBaseDir(ctx), in.Path)
+			target, err := resolveReadPath(cfg.resolveBaseDir(ctx), cfg.extraReadDirs, in.Path)
 			if err != nil {
 				return "", err
 			}
@@ -174,11 +215,72 @@ func ReadFile(opts ...Option) react.Tool {
 			if err != nil {
 				return "", err
 			}
-			if int64(len(data)) > maxSize {
-				truncated := utf8util.TruncateBytes(data, int(maxSize))
-				return string(truncated) + "\n...[truncated]", nil
+			probeLen := min(len(data), 512)
+			if bytes.IndexByte(data[:probeLen], 0) >= 0 {
+				return "", fmt.Errorf("%s appears to be a binary file (%d bytes)", in.Path, info.Size())
 			}
-			return string(data), nil
+
+			byteTruncated := false
+			if int64(len(data)) > maxSize {
+				data = utf8util.TruncateBytes(data, int(maxSize))
+				byteTruncated = true
+			}
+
+			showLineNumbers := true
+			if in.LineNumbers != nil {
+				showLineNumbers = *in.LineNumbers
+			}
+
+			raw := string(data)
+			if raw == "" {
+				return "", nil
+			}
+			lines := strings.Split(raw, "\n")
+			// Avoid counting a trailing newline as an extra empty line.
+			hasTrailingNL := strings.HasSuffix(raw, "\n")
+			if hasTrailingNL && len(lines) > 0 && lines[len(lines)-1] == "" {
+				lines = lines[:len(lines)-1]
+			}
+			totalLines := len(lines)
+
+			offset := in.Offset
+			if offset <= 0 {
+				offset = 1
+			}
+			if offset > totalLines {
+				return fmt.Sprintf("[offset %d is beyond end of file (%d lines)]", offset, totalLines), nil
+			}
+
+			limit := in.Limit
+			if limit <= 0 {
+				limit = defaultReadFileLines
+			}
+			if limit > maxReadFileLines {
+				limit = maxReadFileLines
+			}
+
+			startIdx := offset - 1
+			endIdx := min(totalLines, startIdx+limit)
+			slice := lines[startIdx:endIdx]
+
+			var b strings.Builder
+			for i, line := range slice {
+				if i > 0 {
+					b.WriteByte('\n')
+				}
+				if showLineNumbers {
+					fmt.Fprintf(&b, "%d\t%s", offset+i, line)
+				} else {
+					b.WriteString(line)
+				}
+			}
+
+			if endIdx < totalLines {
+				fmt.Fprintf(&b, "\n\n[showing lines %d-%d of %d total; pass offset=%d to continue]", offset, endIdx, totalLines, endIdx+1)
+			} else if byteTruncated {
+				b.WriteString("\n...[truncated]")
+			}
+			return b.String(), nil
 		},
 		react.ReadOnly(),
 	)
@@ -213,17 +315,18 @@ func WriteFile(opts ...Option) react.Tool {
 }
 
 type editFileInput struct {
-	Path      string `json:"path" desc:"The path of the file to edit"`
-	OldString string `json:"old_string" desc:"The exact unique text chunk to replace"`
-	NewString string `json:"new_string" desc:"The replacement text"`
+	Path       string `json:"path" desc:"The path of the file to edit"`
+	OldString  string `json:"old_string" desc:"The exact text chunk to replace"`
+	NewString  string `json:"new_string" desc:"The replacement text"`
+	ReplaceAll bool   `json:"replace_all,omitempty" desc:"When true, replace all occurrences of old_string instead of requiring a single unique match"`
 }
 
-// EditFile returns a tool to safely replace unique chunks of text in a file. Marked Destructive.
+// EditFile returns a tool to safely replace unique (or all) chunks of text in a file. Marked Destructive.
 func EditFile(opts ...Option) react.Tool {
 	cfg := parseOpts(opts)
 	return react.NewTool(
 		"edit_file",
-		"Perform a surgical search-and-replace of an exact text chunk in a file. old_string must appear exactly once.",
+		"Perform a surgical search-and-replace of an exact text chunk in a file. old_string must appear exactly once unless replace_all is true.",
 		func(ctx context.Context, in editFileInput) (string, error) {
 			target, err := resolvePath(cfg.resolveBaseDir(ctx), in.Path)
 			if err != nil {
@@ -250,16 +353,32 @@ func EditFile(opts ...Option) react.Tool {
 				slog.ErrorContext(ctx, "edit_file: old_string not found", "path", target)
 				return "", fmt.Errorf("old_string not found in %s", target)
 			}
-			if count > 1 {
+			if !in.ReplaceAll && count > 1 {
 				slog.ErrorContext(ctx, "edit_file: old_string matches multiple occurrences", "count", count, "path", target)
-				return "", fmt.Errorf("old_string matches %d occurrences in %s; must be uniquely identifiable", count, target)
+				return "", fmt.Errorf("old_string matches %d occurrences in %s; must be uniquely identifiable (or pass replace_all=true)", count, target)
 			}
 
-			updated := strings.Replace(content, in.OldString, in.NewString, 1)
+			var updated string
+			var summary string
+			if in.ReplaceAll {
+				updated = strings.ReplaceAll(content, in.OldString, in.NewString)
+				summary = fmt.Sprintf("Successfully edited %s (%d replacements)", target, count)
+			} else {
+				idx := strings.Index(content, in.OldString)
+				startLine := strings.Count(content[:idx], "\n") + 1
+				endLine := startLine + strings.Count(in.NewString, "\n")
+				updated = strings.Replace(content, in.OldString, in.NewString, 1)
+				if endLine == startLine {
+					summary = fmt.Sprintf("Successfully edited %s (line %d, 1 replacement)", target, startLine)
+				} else {
+					summary = fmt.Sprintf("Successfully edited %s (lines %d-%d, 1 replacement)", target, startLine, endLine)
+				}
+			}
+
 			if err := os.WriteFile(target, []byte(updated), perm); err != nil {
 				return "", fmt.Errorf("failed to write updated file: %w", err)
 			}
-			return fmt.Sprintf("Successfully edited %s", target), nil
+			return summary, nil
 		},
 		react.Destructive(),
 	)
@@ -306,15 +425,49 @@ func ListDir(opts ...Option) react.Tool {
 }
 
 type shellInput struct {
-	Command string `json:"command" desc:"The shell command to execute"`
+	Command        string `json:"command" desc:"The shell command to execute"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" desc:"Optional timeout in seconds (default 60, max 600)"`
+}
+
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.limit <= 0 {
+		return c.buf.Write(p)
+	}
+	rem := c.limit - c.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = c.buf.Write(p)
+		} else {
+			_, _ = c.buf.Write(p[:rem])
+			c.truncated = true
+		}
+	} else if len(p) > 0 {
+		c.truncated = true
+	}
+	// Always report full write so child processes never die with EPIPE due to cap.
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	if !c.truncated {
+		return c.buf.String()
+	}
+	b := utf8util.TruncateBytes(c.buf.Bytes(), c.buf.Len())
+	return string(b) + "\n...[stream output capped at 2MB]"
 }
 
 // Shell returns a tool to execute arbitrary bash/sh commands. Marked Destructive and Sequential.
 func Shell(opts ...Option) react.Tool {
 	cfg := parseOpts(opts)
-	timeout := cfg.timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
+	baseTimeout := cfg.timeout
+	if baseTimeout <= 0 {
+		baseTimeout = defaultShellTimeout
 	}
 
 	return react.NewTool(
@@ -329,16 +482,26 @@ func Shell(opts ...Option) react.Tool {
 				shell = "sh"
 			}
 
+			timeout := baseTimeout
+			if in.TimeoutSeconds > 0 {
+				timeout = time.Duration(in.TimeoutSeconds) * time.Second
+				if timeout > maxShellTimeout {
+					timeout = maxShellTimeout
+				}
+			}
+
 			cctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 
 			cmd := exec.CommandContext(cctx, shell, "-c", in.Command)
+			prepareShellCmd(cmd)
 			if workDir := cfg.resolveWorkDir(ctx); workDir != "" {
 				cmd.Dir = workDir
 			}
-			var outBuf, errBuf bytes.Buffer
-			cmd.Stdout = &outBuf
-			cmd.Stderr = &errBuf
+			outBuf := &cappedBuffer{limit: maxShellStreamBytes}
+			errBuf := &cappedBuffer{limit: maxShellStreamBytes}
+			cmd.Stdout = outBuf
+			cmd.Stderr = errBuf
 
 			runErr := cmd.Run()
 			out := outBuf.String()
@@ -357,6 +520,12 @@ func Shell(opts ...Option) react.Tool {
 
 			if runErr != nil {
 				slog.ErrorContext(ctx, "shell command failed", "command", in.Command, "error", runErr)
+				if cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+					if res.Len() > 0 {
+						return res.String(), fmt.Errorf("command timed out after %s: %w", timeout, runErr)
+					}
+					return fmt.Sprintf("command timed out after %s", timeout), fmt.Errorf("command timed out after %s: %w", timeout, runErr)
+				}
 				if res.Len() > 0 {
 					return res.String(), fmt.Errorf("exit status: %w", runErr)
 				}
@@ -372,8 +541,8 @@ func Shell(opts ...Option) react.Tool {
 	)
 }
 
-// NewFilesystem returns standard file tools confined to baseDir.
-// Additional options (such as WithBaseDirFunc) are applied to every returned tool.
+// NewFilesystem returns standard file and search tools confined to baseDir.
+// Additional options (such as WithBaseDirFunc or WithExtraReadDirs) are applied to every returned tool.
 func NewFilesystem(baseDir string, opts ...Option) []react.Tool {
 	allOpts := make([]Option, 0, len(opts)+1)
 	allOpts = append(allOpts, WithBaseDir(baseDir))
@@ -383,5 +552,7 @@ func NewFilesystem(baseDir string, opts ...Option) []react.Tool {
 		WriteFile(allOpts...),
 		EditFile(allOpts...),
 		ListDir(allOpts...),
+		Glob(allOpts...),
+		Grep(allOpts...),
 	}
 }

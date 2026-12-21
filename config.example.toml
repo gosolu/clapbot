@@ -41,7 +41,7 @@ gateway_token = ""
 # LLM Model Profiles
 #
 # Define one or more named profiles. Each profile specifies a provider and model.
-# Supported providers: openai, anthropic, deepseek, gemini, opencode, mock
+# Supported providers: openai, anthropic, deepseek, gemini, opencode, openrouter, mock
 # Supported wire_api: chat (default: /v1/chat/completions), responses (/v1/responses)
 # ------------------------------------------------------------------------------
 [profiles.default]
@@ -65,6 +65,16 @@ api_key = "${DEEPSEEK_API_KEY}"
 provider = "anthropic"
 model = "claude-sonnet-4-5"
 api_key = "${ANTHROPIC_API_KEY}"
+# cache_ttl = "5m" # Optional Anthropic prompt cache TTL ("5m" | "1h")
+
+# Example: OpenRouter gateway profile
+# [profiles.openrouter]
+# provider = "openrouter"
+# model = "openrouter/auto"
+# api_key = "${OPENROUTER_API_KEY}"
+# referer = "https://github.com/gosolu/clapbot"
+# title = "Clapbot"
+# categories = ["cli-agent"]
 
 # Example: Google Gemini profile (native v1beta or OpenAI-compatible mode)
 [profiles.gemini]
@@ -185,6 +195,31 @@ search_provider = "duckduckgo"
 # search_api_key = "${DEEPSEEK_API_KEY}" # Required if search_provider = "brave", "tavily", or "deepseek"
 # fetch_provider = "direct"              # direct | deepseek
 # fetch_api_key = "${DEEPSEEK_API_KEY}"  # Optional override for DeepSeek Fetch API
+
+# ------------------------------------------------------------------------------
+# Runtime Resilience (powered by gosolu/react v0.2.3)
+# ------------------------------------------------------------------------------
+[resilience]
+overflow_recovery = true     # Auto-compact and retry on provider ErrContextOverflow
+overflow_max_retries = 2
+loop_detector = true         # Warn once then halt repeated failing/oscillating tool loops
+loop_max_identical = 3
+loop_max_cycles = 3
+loop_max_warnings = 1
+auto_continue_on_length = 2  # Automatically continue truncated StopLength responses (0 disables)
+model_timeout_seconds = 120  # Per-model-call timeout in seconds (0 disables)
+# max_tool_calls = 0         # Optional per-run tool call budget (0 = unlimited)
+# max_wall_seconds = 0       # Optional per-run wall clock limit (0 = unlimited)
+
+# ------------------------------------------------------------------------------
+# Deterministic Lifecycle Command Hooks (Claude Code style)
+# Exit 0 permits (stdout on before_prompt/post_tool injects context); exit 2 blocks.
+# ------------------------------------------------------------------------------
+# [hooks]
+# [[hooks.pre_tool]]
+# matcher = "edit_file|write_file"
+# command = "scripts/check_policy.sh"
+# timeout_seconds = 10
 
 # ------------------------------------------------------------------------------
 # Agents (~/.clapbot/agents/<name>/)

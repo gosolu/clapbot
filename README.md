@@ -11,7 +11,7 @@ Inspired by **OpenClaw**, **Nanobot**, and **ZeroClaw**.
 
 ## Features
 
-- **Powered by `gosolu/react`:** Unified ReAct loop, streaming events, progressive disclosure `SKILL.md` skills, lifecycle hooks, context summarization, and `AsTool` sub-agents.
+- **Powered by `gosolu/react` v0.2.3:** Unified ReAct loop, streaming events, progressive disclosure `SKILL.md` skills, native KV prompt-cache controls (`anthropic`, `openai`, `deepseek`, `openrouter`), two-tier provider-calibrated context compaction, reactive context-overflow recovery, doom-loop detection, `StopLength` auto-continuation, deterministic user command hooks, read-only Plan Mode, and `AsTool` / opt-in prefix-sharing `AsForkTool` sub-agents.
 - **Single Pure-Go Binary (`CGO_ENABLED=0`):** Cross-compiles cleanly with zero CGO dependencies.
 - **Unified Gateway & Message Bus:**
   - **Interactive CLI (`clapbot chat`):** Lightweight native-scrollback REPL that automatically attaches to the running local Gateway daemon over WebSocket or runs embedded in-process, with interactive `huh` pickers for `/sessions` and `/model`.
@@ -21,7 +21,8 @@ Inspired by **OpenClaw**, **Nanobot**, and **ZeroClaw**.
   - **SQLite (`~/.clapbot/state/clapbot.db`):** Implements `react.Store` for conversation history, session/workspace bindings, cron schedules, and **FTS5** full-text search.
   - **Folder-Based Agents & Markdown Memory (`~/.clapbot/agents/<name>/{agent.toml,prompt.md,SOUL.md}` + `memory/{USER.md,MEMORY.md,topics/*.md,daily/*.md}`):** Composed dynamically into the system prompt on every turn and updated via `memory_read`, `memory_save`, and `memory_search` tools.
 - **Proactive Cron & One-Shot Timers:** Persistent scheduler with `schedule_create`, `schedule_list`, and `schedule_delete` tools that wake the agent and push results to Telegram, Feishu, or CLI.
-- **Built-in Web, Channel & MCP Tools:**
+- **Built-in Coding, Web, Channel & MCP Tools:**
+  - Workspace-confined `read_file` (1-based `offset`/`limit`, line numbers, spill-file read access), `write_file`, `edit_file` (`replace_all` + line summaries), `list_dir`, pure-Go `glob` (`**`), pure-Go `grep` (regex/literal/context), and hardened `shell` (per-call timeout, process-group kill, bounded buffers).
   - `web_fetch` (HTML-to-Markdown, DeepSeek Fetch) and `web_search` (DuckDuckGo, Brave, Tavily, DeepSeek).
   - `channel_send_message` and `channel_send_file` for proactive notifications and file delivery.
   - Native **MCP Client Plugin** (`stdio` and Streamable HTTP JSON-RPC 2.0) bridged via `react.Plugin`.
@@ -66,7 +67,8 @@ CGO_ENABLED=0 go build -o clapbot ./cmd/clapbot
 | `/sessions [id]` | List recent sessions (or open interactive picker in CLI) / switch to `id` |
 | `/workspace [path]` | Show or change the current session's filesystem workspace |
 | `/model [profile]` | Show or switch the active model profile (`default`, `fast`, `reasoner`, etc.) |
-| `/compact` | Summarize and compact current conversation history via `react.ContextSummarizer` |
+| `/plan [on\|off]` | Toggle read-only Plan Mode (deterministically blocks mutating tools until `/plan off`) |
+| `/compact` | Summarize and compact current conversation history (prefix-reusing two-tier compaction) |
 | `/schedules` | List active cron jobs and one-shot timers |
 | `/tools` | List all registered tools (including MCP and sub-agent tools) |
 | `/skills` | List all loaded `SKILL.md` skills |

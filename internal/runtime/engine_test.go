@@ -544,7 +544,7 @@ func TestEnginePerSessionWorkspaceScoping(t *testing.T) {
 
 	var sawSessionContent bool
 	for _, m := range res.Messages {
-		if m.Role == react.RoleTool && m.Name == "read_file" && m.Text() == "session-ws" {
+		if m.Role == react.RoleTool && m.Name == "read_file" && strings.Contains(m.Text(), "session-ws") {
 			sawSessionContent = true
 		}
 	}

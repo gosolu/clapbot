@@ -26,7 +26,111 @@ type Config struct {
 	Mode           string                     `toml:"mode,omitempty"` // chat | superagent (default: chat)
 	SuperAgent     SuperAgentConfig           `toml:"superagent,omitempty"`
 	PromptCache    PromptCacheConfig          `toml:"prompt_cache,omitempty"`
+	Resilience     ResilienceConfig           `toml:"resilience,omitempty"`
+	Hooks          HooksConfig                `toml:"hooks,omitempty"`
 	MCPServers     map[string]MCPServerConfig `toml:"mcp_servers"`
+}
+
+// ResilienceConfig configures gosolu/react v0.2.3 runtime resilience primitives
+// (reactive overflow recovery, doom-loop detection, length continuation, and budgets).
+type ResilienceConfig struct {
+	OverflowRecovery     *bool `toml:"overflow_recovery,omitempty"`       // default: true
+	OverflowMaxRetries   int   `toml:"overflow_max_retries,omitempty"`    // default: 2
+	LoopDetector         *bool `toml:"loop_detector,omitempty"`           // default: true
+	LoopMaxIdentical     int   `toml:"loop_max_identical,omitempty"`      // default: 3
+	LoopMaxCycles        int   `toml:"loop_max_cycles,omitempty"`         // default: 3
+	LoopMaxWarnings      int   `toml:"loop_max_warnings,omitempty"`       // default: 1
+	AutoContinueOnLength *int  `toml:"auto_continue_on_length,omitempty"` // default: 2 (0 disables)
+	ModelTimeoutSeconds  *int  `toml:"model_timeout_seconds,omitempty"`   // default: 120 (0 disables)
+	MaxToolCalls         int   `toml:"max_tool_calls,omitempty"`          // 0 = unlimited
+	MaxWallSeconds       int   `toml:"max_wall_seconds,omitempty"`        // 0 = unlimited
+}
+
+// OverflowRecoveryEnabled reports whether reactive context-overflow recovery is enabled.
+func (r ResilienceConfig) OverflowRecoveryEnabled() bool {
+	if r.OverflowRecovery == nil {
+		return true
+	}
+	return *r.OverflowRecovery
+}
+
+// EffectiveOverflowMaxRetries returns the configured emergency compaction retry bound.
+func (r ResilienceConfig) EffectiveOverflowMaxRetries() int {
+	if r.OverflowMaxRetries <= 0 {
+		return 2
+	}
+	return r.OverflowMaxRetries
+}
+
+// LoopDetectorEnabled reports whether doom-loop detection is enabled.
+func (r ResilienceConfig) LoopDetectorEnabled() bool {
+	if r.LoopDetector == nil {
+		return true
+	}
+	return *r.LoopDetector
+}
+
+// EffectiveLoopMaxIdentical returns the threshold for repeated identical tool calls.
+func (r ResilienceConfig) EffectiveLoopMaxIdentical() int {
+	if r.LoopMaxIdentical <= 0 {
+		return 3
+	}
+	return r.LoopMaxIdentical
+}
+
+// EffectiveLoopMaxCycles returns the threshold for period-2 alternating tool call cycles.
+func (r ResilienceConfig) EffectiveLoopMaxCycles() int {
+	if r.LoopMaxCycles <= 0 {
+		return 3
+	}
+	return r.LoopMaxCycles
+}
+
+// EffectiveLoopMaxWarnings returns how many warnings are injected before stopping on a loop.
+func (r ResilienceConfig) EffectiveLoopMaxWarnings() int {
+	if r.LoopMaxWarnings == 0 {
+		return 1
+	}
+	return r.LoopMaxWarnings
+}
+
+// EffectiveAutoContinueOnLength returns max StopLength auto-continuations (default 2; 0 disables).
+func (r ResilienceConfig) EffectiveAutoContinueOnLength() int {
+	if r.AutoContinueOnLength == nil {
+		return 2
+	}
+	if *r.AutoContinueOnLength < 0 {
+		return 0
+	}
+	return *r.AutoContinueOnLength
+}
+
+// EffectiveModelTimeoutSeconds returns per-model-call timeout in seconds (default 120; 0 disables).
+func (r ResilienceConfig) EffectiveModelTimeoutSeconds() int {
+	if r.ModelTimeoutSeconds == nil {
+		return 120
+	}
+	if *r.ModelTimeoutSeconds < 0 {
+		return 0
+	}
+	return *r.ModelTimeoutSeconds
+}
+
+// HooksConfig configures deterministic user lifecycle shell command hooks.
+type HooksConfig struct {
+	BeforePrompt []CommandHookConfig `toml:"before_prompt,omitempty"`
+	PreTool      []CommandHookConfig `toml:"pre_tool,omitempty"`
+	PostTool     []CommandHookConfig `toml:"post_tool,omitempty"`
+	OnRunEnd     []CommandHookConfig `toml:"on_run_end,omitempty"`
+}
+
+// CommandHookConfig defines a single shell command hook triggered on a lifecycle event.
+// Exit 0 permits execution (and optionally injects stdout as context on before_prompt/post_tool);
+// Exit 2 deterministically blocks the action (with stderr/stdout as reason).
+type CommandHookConfig struct {
+	Matcher        string `toml:"matcher,omitempty"`         // glob or pipe-separated tool patterns, e.g. "edit_file|write_file"
+	Command        string `toml:"command"`                   // shell command; receives JSON event payload on stdin
+	TimeoutSeconds int    `toml:"timeout_seconds,omitempty"` // default: 10
 }
 
 // PromptCacheConfig tunes prompt prefix stability, clock throttling, output spilling, and compaction.
@@ -58,12 +162,18 @@ func (c *Config) IsSuperAgent() bool {
 
 // ProfileConfig defines a named LLM provider and model profile.
 type ProfileConfig struct {
-	Provider      string `toml:"provider"` // openai | anthropic | deepseek | gemini | opencode | mock
-	Model         string `toml:"model"`
-	APIKey        string `toml:"api_key"`
-	BaseURL       string `toml:"base_url,omitempty"`
-	WireAPI       string `toml:"wire_api,omitempty"`       // chat | responses
-	ContextBudget int    `toml:"context_budget,omitempty"` // optional per-profile compaction budget override
+	Provider        string   `toml:"provider"` // openai | anthropic | deepseek | gemini | opencode | openrouter | mock
+	Model           string   `toml:"model"`
+	APIKey          string   `toml:"api_key"`
+	BaseURL         string   `toml:"base_url,omitempty"`
+	WireAPI         string   `toml:"wire_api,omitempty"`         // chat | responses
+	ContextBudget   int      `toml:"context_budget,omitempty"`   // optional per-profile compaction budget override
+	ReasoningEffort string   `toml:"reasoning_effort,omitempty"` // low | medium | high | xhigh
+	CacheTTL        string   `toml:"cache_ttl,omitempty"`        // anthropic prompt cache TTL: "5m" | "1h"
+	SessionHeader   string   `toml:"session_header,omitempty"`   // optional DeepSeek session affinity HTTP header override
+	Referer         string   `toml:"referer,omitempty"`          // OpenRouter HTTP-Referer attribution header
+	Title           string   `toml:"title,omitempty"`            // OpenRouter X-OpenRouter-Title attribution header
+	Categories      []string `toml:"categories,omitempty"`       // OpenRouter X-OpenRouter-Categories attribution header
 }
 
 // PermissionsConfig defines tool permission policies.

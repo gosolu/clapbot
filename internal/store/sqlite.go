@@ -38,12 +38,18 @@ type SessionPromptState struct {
 	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
+const (
+	SessionModeNormal = "normal"
+	SessionModePlan   = "plan"
+)
+
 // Session represents metadata for a conversation session.
 type Session struct {
 	ID           string        `json:"id"`
 	Title        string        `json:"title"`
 	WorkspaceDir string        `json:"workspace_dir"`
 	Profile      string        `json:"profile"`
+	Mode         string        `json:"mode,omitempty"`
 	MessageCount int           `json:"message_count"`
 	Usage        *SessionUsage `json:"usage,omitempty"`
 	CreatedAt    time.Time     `json:"created_at"`
@@ -105,6 +111,7 @@ func (s *SQLiteStore) migrate() error {
 			title TEXT NOT NULL DEFAULT '',
 			workspace_dir TEXT NOT NULL DEFAULT '',
 			profile TEXT NOT NULL DEFAULT '',
+			mode TEXT NOT NULL DEFAULT 'normal',
 			created_at DATETIME NOT NULL,
 			updated_at DATETIME NOT NULL
 		);`,
@@ -282,6 +289,13 @@ func (s *SQLiteStore) migrate() error {
 	for _, q := range stmts {
 		if _, err := s.db.Exec(q); err != nil {
 			return fmt.Errorf("store: migrate: %w", err)
+		}
+	}
+
+	// Idempotent column migration for existing databases created before Plan Mode.
+	if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'normal'`); err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("store: migrate sessions.mode: %w", err)
 		}
 	}
 
@@ -517,20 +531,23 @@ func (s *SQLiteStore) GetSession(ctx context.Context, sessionID string) (*Sessio
 		uUpdated                         sql.NullTime
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT s.id, s.title, s.workspace_dir, s.profile, s.created_at, s.updated_at,
+		`SELECT s.id, s.title, s.workspace_dir, s.profile, s.mode, s.created_at, s.updated_at,
 		        (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id),
 		        u.model_calls, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.provider, u.updated_at
 		 FROM sessions s
 		 LEFT JOIN session_usage u ON u.session_id = s.id
 		 WHERE s.id = ?`,
 		sessionID,
-	).Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount,
+	).Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.Mode, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount,
 		&uCalls, &uIn, &uOut, &uRead, &uWrite, &uProv, &uUpdated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if sess.Mode == "" {
+		sess.Mode = SessionModeNormal
 	}
 	if uCalls.Valid && uCalls.Int64 > 0 {
 		sess.Usage = &SessionUsage{
@@ -569,13 +586,28 @@ func (s *SQLiteStore) UpdateSessionProfile(ctx context.Context, sessionID, profi
 	return err
 }
 
+// UpdateSessionMode updates the execution mode ("normal" or "plan") for a session.
+func (s *SQLiteStore) UpdateSessionMode(ctx context.Context, sessionID, mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != SessionModePlan {
+		mode = SessionModeNormal
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET mode = ?, updated_at = ? WHERE id = ?`,
+		mode, time.Now().UTC(), sessionID,
+	)
+	return err
+}
+
 // ListSessions lists recent sessions ordered by updated_at DESC.
 func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) ([]Session, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT s.id, s.title, s.workspace_dir, s.profile, s.created_at, s.updated_at,
+		`SELECT s.id, s.title, s.workspace_dir, s.profile, s.mode, s.created_at, s.updated_at,
 		        (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id),
 		        u.model_calls, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.provider, u.updated_at
 		 FROM sessions s
@@ -597,9 +629,12 @@ func (s *SQLiteStore) ListSessions(ctx context.Context, limit int) ([]Session, e
 			uProv                            sql.NullString
 			uUpdated                         sql.NullTime
 		)
-		if err := rows.Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount,
+		if err := rows.Scan(&sess.ID, &sess.Title, &sess.WorkspaceDir, &sess.Profile, &sess.Mode, &sess.CreatedAt, &sess.UpdatedAt, &sess.MessageCount,
 			&uCalls, &uIn, &uOut, &uRead, &uWrite, &uProv, &uUpdated); err != nil {
 			return nil, err
+		}
+		if sess.Mode == "" {
+			sess.Mode = SessionModeNormal
 		}
 		if uCalls.Valid && uCalls.Int64 > 0 {
 			sess.Usage = &SessionUsage{

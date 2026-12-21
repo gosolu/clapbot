@@ -87,7 +87,8 @@ Usage:
 Common Flags:
   --home <dir>                      Clapbot home directory (default ~/.clapbot or $CLAPBOT_HOME)
   --session <id>                    Resume a specific session ID
-  --workspace <dir>                 Workspace directory for file and shell tools`)
+  --workspace <dir>                 Workspace directory for file and shell tools
+  --mode <normal|plan>              Execution mode (plan blocks mutating tools until /plan off)`)
 }
 
 func runChat(args []string) error {
@@ -95,6 +96,7 @@ func runChat(args []string) error {
 	homeDir := fs.String("home", "", "Clapbot home directory")
 	sessionID := fs.String("session", "", "Session ID to resume")
 	workspace := fs.String("workspace", "", "Workspace directory")
+	mode := fs.String("mode", "", "Execution mode: normal | plan")
 	prompt := fs.String("m", "", "Run a single message and exit")
 	direct := fs.Bool("direct", false, "Force in-process execution without attaching to Gateway")
 	if err := fs.Parse(args); err != nil {
@@ -104,7 +106,7 @@ func runChat(args []string) error {
 		return err
 	}
 	if *prompt != "" {
-		return executeSinglePrompt(*homeDir, *sessionID, *workspace, *prompt)
+		return executeSinglePrompt(*homeDir, *sessionID, *workspace, *mode, *prompt)
 	}
 
 	cfg, err := config.Load(*homeDir)
@@ -119,6 +121,7 @@ func runChat(args []string) error {
 			return cli.RunREPL(ctx, cli.REPLOptions{
 				SessionID: *sessionID,
 				Workspace: *workspace,
+				Mode:      *mode,
 				Gateway:   gwClient,
 			})
 		}
@@ -136,6 +139,7 @@ func runChat(args []string) error {
 	return cli.RunREPL(ctx, cli.REPLOptions{
 		SessionID: *sessionID,
 		Workspace: *workspace,
+		Mode:      *mode,
 		Engine:    eng,
 	})
 }
@@ -145,6 +149,7 @@ func runOneShot(args []string) error {
 	homeDir := fs.String("home", "", "Clapbot home directory")
 	sessionID := fs.String("session", "", "Session ID")
 	workspace := fs.String("workspace", "", "Workspace directory")
+	mode := fs.String("mode", "", "Execution mode: normal | plan")
 	prompt := fs.String("m", "", "Prompt message")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -159,10 +164,10 @@ func runOneShot(args []string) error {
 	if msg == "" {
 		return fmt.Errorf("prompt is required (use -m \"...\" or positional args)")
 	}
-	return executeSinglePrompt(*homeDir, *sessionID, *workspace, msg)
+	return executeSinglePrompt(*homeDir, *sessionID, *workspace, *mode, msg)
 }
 
-func executeSinglePrompt(homeDir, sessionID, workspace, prompt string) error {
+func executeSinglePrompt(homeDir, sessionID, workspace, mode, prompt string) error {
 	cfg, err := config.Load(homeDir)
 	if err != nil {
 		return err
@@ -182,6 +187,7 @@ func executeSinglePrompt(homeDir, sessionID, workspace, prompt string) error {
 		ChatID:           "oneshot",
 		Input:            prompt,
 		DefaultWorkspace: workspace,
+		Mode:             mode,
 	})
 	if err != nil {
 		return err

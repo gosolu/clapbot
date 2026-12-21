@@ -27,6 +27,7 @@ const (
 type REPLOptions struct {
 	SessionID string
 	Workspace string
+	Mode      string          // Optional initial execution mode ("normal" | "plan")
 	Engine    *runtime.Engine // Used when running embedded in-process
 	Gateway   *gateway.Client // Used when attaching to a running local Gateway daemon
 }
@@ -93,6 +94,7 @@ func RunREPL(ctx context.Context, opts REPLOptions) error {
 			ChatID:           "local",
 			Input:            input,
 			DefaultWorkspace: workspace,
+			Mode:             opts.Mode,
 		}
 
 		// Run turn with Ctrl+C cancellation per turn
@@ -100,8 +102,13 @@ func RunREPL(ctx context.Context, opts REPLOptions) error {
 		newSID, exit, err := executeREPLTurn(turnCtx, opts, req)
 		stopSig()
 
+		// Once the user toggles /plan interactively, let the persisted session mode govern.
+		if strings.HasPrefix(strings.ToLower(input), "/plan ") {
+			opts.Mode = ""
+		}
+
 		if err != nil {
-			fmt.Printf("\n%s[error] %v%s\n\n", ansiRed, err, ansiReset)
+			fmt.Printf("\n%s[error] %s%s\n\n", ansiRed, runtime.FormatRuntimeError(err), ansiReset)
 		}
 		if newSID != "" {
 			sessionID = newSID
@@ -168,6 +175,7 @@ func streamEngineTurn(ctx context.Context, eng *runtime.Engine, req runtime.Turn
 				return ""
 			}(),
 			ev.ToolResult != nil && ev.ToolResult.IsError,
+			ev.Compaction,
 			&inReasoning, &inText,
 		)
 	}
@@ -194,7 +202,7 @@ func streamGatewayTurn(ctx context.Context, gw *gateway.Client, req runtime.Turn
 			return frame.Command.NewSessionID, frame.Command.Exit || frame.Command.Detach, nil
 		}
 		renderEvent(frame.EventType, frame.Agent, frame.Depth, frame.Text,
-			frame.ToolName, frame.ToolArgs, frame.ToolIsError,
+			frame.ToolName, frame.ToolArgs, frame.ToolIsError, frame.Compaction,
 			&inReasoning, &inText)
 	}
 	if inReasoning || inText {
@@ -212,6 +220,7 @@ func renderEvent(
 	toolName string,
 	toolArgs string,
 	toolIsErr bool,
+	compaction *react.CompactionEvent,
 	inReasoning *bool,
 	inText *bool,
 ) {
@@ -256,6 +265,22 @@ func renderEvent(
 	case react.EventToolResult:
 		if toolIsErr {
 			fmt.Printf("%s  ✗ %s returned error%s\n", ansiRed, toolName, ansiReset)
+		}
+
+	case react.EventCompaction:
+		if compaction != nil {
+			if *inReasoning || *inText {
+				fmt.Print(ansiReset + "\n")
+				*inReasoning = false
+				*inText = false
+			}
+			if compaction.Reactive {
+				fmt.Printf("%s🗜 overflow recovery #%d: compacted %d → %d messages%s\n",
+					ansiDim, compaction.Attempt, compaction.BeforeMessages, compaction.AfterMessages, ansiReset)
+			} else {
+				fmt.Printf("%s🗜 compacted context: %d → %d messages%s\n",
+					ansiDim, compaction.BeforeMessages, compaction.AfterMessages, ansiReset)
+			}
 		}
 	}
 }

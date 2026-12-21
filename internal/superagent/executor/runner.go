@@ -29,15 +29,17 @@ Use worker_reply only to communicate directly with the requester when appropriat
 
 // WorkerRunner manages concurrent worker sessions, per-ticket directories, and execution slots.
 type WorkerRunner struct {
-	eng        *superagent.Engine
-	repos      superagent.Repositories
-	provider   react.Provider
-	model      string
-	store      react.Store
-	workRoot   string
-	prepareCmd string
-	maxSlots   int
-	middleware []react.ToolMiddleware
+	eng           *superagent.Engine
+	repos         superagent.Repositories
+	provider      react.Provider
+	model         string
+	store         react.Store
+	workRoot      string
+	prepareCmd    string
+	maxSlots      int
+	contextBudget int
+	middleware    []react.ToolMiddleware
+	extraOpts     []react.Option
 
 	mu          sync.Mutex
 	activeSlots map[string]context.CancelFunc
@@ -45,15 +47,17 @@ type WorkerRunner struct {
 
 // Config configures the WorkerRunner.
 type Config struct {
-	Engine     *superagent.Engine
-	Repos      superagent.Repositories
-	Provider   react.Provider
-	Model      string
-	Store      react.Store
-	WorkRoot   string
-	PrepareCmd string
-	MaxSlots   int
-	Middleware []react.ToolMiddleware
+	Engine        *superagent.Engine
+	Repos         superagent.Repositories
+	Provider      react.Provider
+	Model         string
+	Store         react.Store
+	WorkRoot      string
+	PrepareCmd    string
+	MaxSlots      int
+	ContextBudget int
+	Middleware    []react.ToolMiddleware
+	ExtraOptions  []react.Option
 }
 
 // NewWorkerRunner creates an active WorkerRunner instance.
@@ -66,16 +70,18 @@ func NewWorkerRunner(cfg Config) *WorkerRunner {
 	}
 
 	return &WorkerRunner{
-		eng:         cfg.Engine,
-		repos:       cfg.Repos,
-		provider:    cfg.Provider,
-		model:       cfg.Model,
-		store:       cfg.Store,
-		workRoot:    cfg.WorkRoot,
-		prepareCmd:  cfg.PrepareCmd,
-		maxSlots:    cfg.MaxSlots,
-		middleware:  slices.Clone(cfg.Middleware),
-		activeSlots: map[string]context.CancelFunc{},
+		eng:           cfg.Engine,
+		repos:         cfg.Repos,
+		provider:      cfg.Provider,
+		model:         cfg.Model,
+		store:         cfg.Store,
+		workRoot:      cfg.WorkRoot,
+		prepareCmd:    cfg.PrepareCmd,
+		maxSlots:      cfg.MaxSlots,
+		contextBudget: cfg.ContextBudget,
+		middleware:    slices.Clone(cfg.Middleware),
+		extraOpts:     slices.Clone(cfg.ExtraOptions),
+		activeSlots:   map[string]context.CancelFunc{},
 	}
 }
 
@@ -244,7 +250,7 @@ func (w *WorkerRunner) HandleLaunch(ctx context.Context, p superagent.LaunchPayl
 		},
 	}
 
-	// Create or run worker turn via agent with static-first system prompt.
+	// Create or run worker turn via agent with static-first system prompt and resilience primitives.
 	workerOpts := []react.Option{
 		react.WithName("worker"),
 		react.WithProvider(w.provider),
@@ -254,8 +260,23 @@ func (w *WorkerRunner) HandleLaunch(ctx context.Context, p superagent.LaunchPayl
 		react.WithHooks(hooks),
 		react.WithMaxTurns(20),
 	}
+	if w.contextBudget > 0 {
+		workerOpts = append(workerOpts,
+			react.WithContextManager(react.ToolResultPruner{
+				ThresholdBytes:     8192,
+				HeadBytes:          4096,
+				TailBytes:          1024,
+				ProtectRecentUnits: 2,
+				Fallback:           react.ContextWindow{TargetRatio: 0.7},
+			}, w.contextBudget),
+			react.WithPersistCompaction(),
+		)
+	}
 	if len(w.middleware) > 0 {
 		workerOpts = append(workerOpts, react.WithToolMiddleware(w.middleware...))
+	}
+	if len(w.extraOpts) > 0 {
+		workerOpts = append(workerOpts, w.extraOpts...)
 	}
 	workerAgent, err := react.New(workerOpts...)
 	if err != nil {

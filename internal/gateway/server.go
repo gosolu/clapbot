@@ -31,6 +31,7 @@ type WSFrame struct {
 	ToolArgs     string                 `json:"tool_args,omitempty"`
 	ToolResult   string                 `json:"tool_result,omitempty"`
 	ToolIsError  bool                   `json:"tool_is_error,omitempty"`
+	Compaction   *react.CompactionEvent `json:"compaction,omitempty"`
 	Output       string                 `json:"output,omitempty"`
 	Command      *runtime.CommandResult `json:"command,omitempty"`
 	ErrorMessage string                 `json:"error,omitempty"`
@@ -242,16 +243,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		for ev, err := range s.engine.StreamTurn(ctx, req) {
 			if err != nil {
 				slog.ErrorContext(ctx, "WS stream turn error", "session_id", req.SessionID, "error", err)
-				_ = wsjson.Write(ctx, conn, WSFrame{Type: "error", ErrorMessage: err.Error()})
+				_ = wsjson.Write(ctx, conn, WSFrame{Type: "error", ErrorMessage: runtime.FormatRuntimeError(err)})
 				break
 			}
 			frame := WSFrame{
-				Type:      "event",
-				EventType: ev.Type,
-				Agent:     ev.Agent,
-				Depth:     ev.Depth,
-				Turn:      ev.Turn,
-				Text:      ev.Text,
+				Type:       "event",
+				EventType:  ev.Type,
+				Agent:      ev.Agent,
+				Depth:      ev.Depth,
+				Turn:       ev.Turn,
+				Text:       ev.Text,
+				Compaction: ev.Compaction,
 			}
 			if ev.ToolCall != nil {
 				frame.ToolName = ev.ToolCall.Name

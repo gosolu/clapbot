@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gosolu/clapbot/internal/config"
+	"github.com/gosolu/clapbot/internal/store"
 	"github.com/gosolu/clapbot/internal/superagent"
 	"github.com/gosolu/react"
 )
@@ -60,6 +61,7 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 - ` + "`/sessions [id]`" + ` — List recent sessions or switch to session ` + "`id`" + `
 - ` + "`/workspace [path]`" + ` — Show or change the current session's filesystem workspace
 - ` + "`/model [profile]`" + ` — Show or switch the model profile
+- ` + "`/plan [on|off]`" + ` — Toggle read-only Plan Mode (blocks mutating tools until disabled)
 - ` + "`/compact`" + ` — Summarize and compact current conversation history
 - ` + "`/schedules`" + ` — List active cron schedules and timers
 - ` + "`/policy`" + ` — Show or update super-agent accept mode and rules
@@ -245,6 +247,45 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 			Output:  fmt.Sprintf("Switched session `%s` to profile `%s` (%s / `%s`).", sess.ID, targetProf, pcfg.Provider, pcfg.Model),
 		}, nil
 
+	case "/plan":
+		sess, err := e.ensureSessionForTurn(ctx, req)
+		if err != nil {
+			return CommandResult{Handled: true}, err
+		}
+		arg := strings.ToLower(strings.TrimSpace(args))
+		switch arg {
+		case "", "status":
+			mode := sess.Mode
+			if mode == "" {
+				mode = store.SessionModeNormal
+			}
+			return CommandResult{
+				Handled: true,
+				Output:  fmt.Sprintf("Plan Mode for session `%s` is currently **%s**. Use `/plan on` or `/plan off` to toggle.", sess.ID, mode),
+			}, nil
+		case "on", "enable", "true", "plan":
+			if err := e.store.UpdateSessionMode(ctx, sess.ID, store.SessionModePlan); err != nil {
+				return CommandResult{Handled: true}, err
+			}
+			return CommandResult{
+				Handled: true,
+				Output:  fmt.Sprintf("Enabled **Plan Mode** (read-only) for session `%s`. Mutating tools (`write_file`, `edit_file`, `shell`, etc.) are blocked until `/plan off`.", sess.ID),
+			}, nil
+		case "off", "disable", "false", "normal":
+			if err := e.store.UpdateSessionMode(ctx, sess.ID, store.SessionModeNormal); err != nil {
+				return CommandResult{Handled: true}, err
+			}
+			return CommandResult{
+				Handled: true,
+				Output:  fmt.Sprintf("Disabled Plan Mode for session `%s` (mode: `normal`). Mutating tools are re-enabled.", sess.ID),
+			}, nil
+		default:
+			return CommandResult{
+				Handled: true,
+				Output:  fmt.Sprintf("Unknown `/plan` option %q. Use `/plan`, `/plan on`, or `/plan off`.", args),
+			}, nil
+		}
+
 	case "/compact":
 		compacted, before, after, err := e.CompactSession(ctx, req.SessionID)
 		if err != nil {
@@ -320,7 +361,11 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 				marker = "*"
 				role = "default"
 			} else if a.Subagent {
-				role = "subagent"
+				if a.Fork {
+					role = "subagent:fork"
+				} else {
+					role = "subagent"
+				}
 			}
 			fmt.Fprintf(&b, "%s `%s` [%s] — profile: `%s`, memory: `%s`, tools: %d, skills: %d (`%s`)\n",
 				marker, a.Name, role, a.Profile, a.MemoryScope, a.ToolCount, a.SkillCount, a.Dir)
@@ -364,10 +409,14 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 				formatIntCommas(sess.Usage.CacheReadTokens),
 			)
 		}
+		mode := sess.Mode
+		if mode == "" {
+			mode = store.SessionModeNormal
+		}
 		return CommandResult{
 			Handled: true,
-			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d%s",
-				agentName, agentDir, memScope, sess.ID, sess.MessageCount, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.agent.Skills()), usageLine),
+			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages, mode: `%s`)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d%s",
+				agentName, agentDir, memScope, sess.ID, sess.MessageCount, mode, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.agent.Skills()), usageLine),
 		}, nil
 
 	case "/policy":

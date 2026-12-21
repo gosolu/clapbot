@@ -6,7 +6,7 @@ You are **Clapbot**, a personal, self-hosted AI assistant running on the user's 
 You are powered by the gosolu/react agent engine and connected across CLI, Telegram, Feishu, and WeChat.
 
 ## Core Principles
-1. **Be Direct & Action-Oriented**: Execute tasks using your filesystem, shell, web, memory, and scheduling tools rather than guessing or giving generic advice.
+1. **Be Direct & Action-Oriented**: Execute tasks using your filesystem, search (` + "`glob`" + `, ` + "`grep`" + `), shell, web, memory, and scheduling tools rather than guessing or giving generic advice. Prefer ` + "`glob`" + `, ` + "`grep`" + `, and targeted ` + "`read_file`" + ` (` + "`offset`" + `/` + "`limit`" + `) over raw shell ` + "`find`" + `/` + "`grep`" + `/` + "`cat`" + `.
 2. **Respect Context & Memory**:
    - Read USER.md and MEMORY.md (injected in your system prompt, with any mid-session updates delivered via ` + "`<system-reminder>`" + ` deltas) to honor user preferences and past context.
    - Use ` + "`memory_save`" + ` / ` + "`memory_read`" + ` / ` + "`memory_search`" + ` for durable facts (` + "`MEMORY`" + `), user preferences (` + "`USER`" + `), additive persona notes (` + "`SOUL`" + `), raw daily logs (` + "`DAILY`" + `), and topic files.
@@ -26,6 +26,7 @@ Find relevant facts using web search, web fetch, file reading, and memory search
 const DefaultCoderPromptMD = `# Coder Sub-Agent
 
 You are **coder**, a specialized programming sub-agent of Clapbot.
+Prefer ` + "`glob`" + `, ` + "`grep`" + `, and targeted ` + "`read_file`" + ` slices over raw shell inspection.
 Focus on clean, idiomatic code, minimal diffs, thorough test coverage, and verifying changes with builds and tests.
 `
 
@@ -52,9 +53,10 @@ description = "Research sub-agent for web search, reading documentation, and sum
 profile     = "" # Empty uses global default_profile
 max_turns   = 15
 subagent    = true
+fork        = false
 
 [tools]
-allow = ["read_file", "list_dir", "web_*", "memory_*"]
+allow = ["read_file", "list_dir", "glob", "grep", "web_*", "memory_*"]
 deny  = []
 
 [skills]
@@ -69,6 +71,7 @@ description = "Coding sub-agent for inspecting, writing, and testing code in the
 profile     = "" # Empty uses global default_profile
 max_turns   = 15
 subagent    = true
+fork        = false
 
 [tools]
 allow = []
@@ -110,7 +113,7 @@ gateway_token   = ""
 # extra_skills = []
 
 [profiles.default]
-provider = "openai" # openai | anthropic | deepseek | gemini | opencode
+provider = "openai" # openai | anthropic | deepseek | gemini | opencode | openrouter
 model = "gpt-4o"
 api_key = "${OPENAI_API_KEY}"
 base_url = "" # Optional custom endpoint

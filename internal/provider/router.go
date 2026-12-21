@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
-	"maps"
 	neturl "net/url"
 	"os"
 	"sort"
@@ -21,6 +20,7 @@ import (
 	"github.com/gosolu/react/provider/mock"
 	"github.com/gosolu/react/provider/openai"
 	"github.com/gosolu/react/provider/opencode"
+	"github.com/gosolu/react/provider/openrouter"
 )
 
 type profileEntry struct {
@@ -67,22 +67,32 @@ func buildProvider(pcfg config.ProfileConfig) (react.Provider, error) {
 
 	switch strings.ToLower(strings.TrimSpace(pcfg.Provider)) {
 	case "openai", "":
+		var opts []openai.Option
+		if isOfficialOpenAIBaseURL(pcfg.BaseURL) {
+			opts = append(opts, openai.WithSessionCacheKey())
+		}
 		return openai.New(rprovider.Config{
 			APIKey:  pcfg.APIKey,
 			BaseURL: pcfg.BaseURL,
 			APIType: apiType,
-		}), nil
+		}, opts...), nil
 	case "anthropic":
+		var opts []anthropic.Option
+		if ttl := strings.TrimSpace(pcfg.CacheTTL); ttl != "" {
+			opts = append(opts, anthropic.WithCacheTTL(ttl))
+		} else {
+			opts = append(opts, anthropic.WithPromptCache())
+		}
 		return anthropic.New(rprovider.Config{
 			APIKey:  pcfg.APIKey,
 			BaseURL: pcfg.BaseURL,
-		}), nil
+		}, opts...), nil
 	case "deepseek":
 		return deepseek.New(rprovider.Config{
 			APIKey:  pcfg.APIKey,
 			BaseURL: pcfg.BaseURL,
 			APIType: apiType,
-		}), nil
+		}, deepseek.WithSessionHeader(pcfg.SessionHeader)), nil
 	case "gemini", "google":
 		apiKey := pcfg.APIKey
 		if apiKey == "" {
@@ -105,6 +115,28 @@ func buildProvider(pcfg config.ProfileConfig) (react.Provider, error) {
 			BaseURL: pcfg.BaseURL,
 			APIType: apiType,
 		}), nil
+	case "openrouter":
+		apiKey := pcfg.APIKey
+		if apiKey == "" {
+			apiKey = os.Getenv("OPENROUTER_API_KEY")
+		}
+		var opts []openrouter.Option
+		if ref := strings.TrimSpace(pcfg.Referer); ref != "" {
+			opts = append(opts, openrouter.WithReferer(ref))
+		}
+		title := strings.TrimSpace(pcfg.Title)
+		if title == "" {
+			title = "Clapbot"
+		}
+		opts = append(opts, openrouter.WithTitle(title))
+		if len(pcfg.Categories) > 0 {
+			opts = append(opts, openrouter.WithCategories(pcfg.Categories...))
+		}
+		return openrouter.New(rprovider.Config{
+			APIKey:  apiKey,
+			BaseURL: pcfg.BaseURL,
+			APIType: apiType,
+		}, opts...), nil
 	case "mock":
 		return mock.New(mock.Text("(mock response)")), nil
 	default:
@@ -194,13 +226,15 @@ func (r *Router) resolve(ctx context.Context, req *react.Request) (react.Provide
 	return nil, nil, fmt.Errorf("no model profiles configured")
 }
 
-func prepareRoutedRequest(ctx context.Context, req *react.Request, pcfg config.ProfileConfig, overrideModel bool) *react.Request {
+func prepareRoutedRequest(_ context.Context, req *react.Request, pcfg config.ProfileConfig, overrideModel bool) *react.Request {
 	cloned := *req
 	if overrideModel || cloned.Model == "" {
 		cloned.Model = pcfg.Model
 	}
+	if cloned.ReasoningEffort == "" && strings.TrimSpace(pcfg.ReasoningEffort) != "" {
+		cloned.ReasoningEffort = react.ReasoningEffort(strings.ToLower(strings.TrimSpace(pcfg.ReasoningEffort)))
+	}
 	cloned.Messages = MergeConsecutiveUserMessages(cloned.Messages)
-	applyProviderCacheControls(ctx, &cloned, pcfg)
 	return &cloned
 }
 
@@ -285,36 +319,6 @@ func isTextOnlyParts(parts []react.Part) bool {
 		}
 	}
 	return true
-}
-
-func applyProviderCacheControls(ctx context.Context, req *react.Request, pcfg config.ProfileConfig) {
-	prov := strings.ToLower(strings.TrimSpace(pcfg.Provider))
-	switch prov {
-	case "anthropic":
-		if req.System != "" && (req.Extra == nil || req.Extra["system"] == nil) {
-			extra := cloneExtra(req.Extra)
-			extra["system"] = []map[string]any{{
-				"type":          "text",
-				"text":          req.System,
-				"cache_control": map[string]string{"type": "ephemeral"},
-			}}
-			req.Extra = extra
-		}
-	case "openai", "":
-		if isOfficialOpenAIBaseURL(pcfg.BaseURL) && (req.Extra == nil || req.Extra["prompt_cache_key"] == nil) {
-			if rc := react.RunContextFrom(ctx); rc != nil && strings.TrimSpace(rc.SessionID) != "" {
-				extra := cloneExtra(req.Extra)
-				extra["prompt_cache_key"] = "clapbot:" + rc.SessionID
-				req.Extra = extra
-			}
-		}
-	}
-}
-
-func cloneExtra(src map[string]any) map[string]any {
-	out := make(map[string]any, len(src)+1)
-	maps.Copy(out, src)
-	return out
 }
 
 func isOfficialOpenAIBaseURL(baseURL string) bool {

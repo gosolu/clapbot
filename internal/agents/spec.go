@@ -74,6 +74,7 @@ type Spec struct {
 	Profile     string                    `toml:"profile,omitempty"`
 	MaxTurns    int                       `toml:"max_turns,omitempty"`
 	Subagent    bool                      `toml:"subagent,omitempty"`
+	Fork        bool                      `toml:"fork,omitempty"`
 	Workspace   string                    `toml:"workspace,omitempty"`
 	Tools       Filter                    `toml:"tools,omitempty"`
 	Skills      Filter                    `toml:"skills,omitempty"`

@@ -111,7 +111,7 @@ func ExecuteChannelTurn(
 	for ev, err := range eng.StreamTurn(ctx, req) {
 		if err != nil {
 			slog.ErrorContext(ctx, "turn error", "channel", req.Channel, "chat_id", req.ChatID, "session_id", req.SessionID, "error", err)
-			errMsg := fmt.Sprintf("❌ Error: %v", err)
+			errMsg := fmt.Sprintf("❌ Error: %s", runtime.FormatRuntimeError(err))
 			if liveMsgID != "" {
 				_ = transport.EditMessage(ctx, req.ChatID, liveMsgID, errMsg)
 			} else {
@@ -135,6 +135,18 @@ func ExecuteChannelTurn(
 				step := fmt.Sprintf("🔧 `%s`", ev.ToolCall.Name)
 				if ev.Depth > 0 {
 					step = fmt.Sprintf("↳ [%s] 🔧 `%s`", ev.Agent, ev.ToolCall.Name)
+				}
+				toolSteps = append(toolSteps, step)
+				if len(toolSteps) > 6 {
+					toolSteps = toolSteps[len(toolSteps)-6:]
+				}
+				flushLive(true)
+			}
+		case react.EventCompaction:
+			if ev.Compaction != nil {
+				step := fmt.Sprintf("🗜 Compacted context (%d → %d msgs)", ev.Compaction.BeforeMessages, ev.Compaction.AfterMessages)
+				if ev.Compaction.Reactive {
+					step = fmt.Sprintf("🗜 Overflow recovery #%d (%d → %d msgs)", ev.Compaction.Attempt, ev.Compaction.BeforeMessages, ev.Compaction.AfterMessages)
 				}
 				toolSteps = append(toolSteps, step)
 				if len(toolSteps) > 6 {

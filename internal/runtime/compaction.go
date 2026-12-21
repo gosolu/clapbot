@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -21,10 +22,11 @@ import (
 const DefaultPrefixCompactionDirective = `Context compaction required: do NOT call any tools.
 Summarize the conversation above concisely and accurately so work can continue seamlessly from this point.
 Preserve:
-1. User goals, constraints, and explicit instructions.
-2. Decisions made, key facts, file paths, symbols, and configuration values discovered.
-3. Tool actions performed and their important outcomes or errors.
-4. Any unfinished tasks, open questions, or next steps.
+1. User goals, constraints, explicit instructions, and active execution mode.
+2. Decisions made, key facts, configuration values, and architectural findings.
+3. Active file paths, modified files, symbols inspected, and verification/test status.
+4. Tool actions performed and their important outcomes or errors.
+5. Any unfinished tasks, open questions, or exact next steps.
 Output only the summary text.`
 
 // CompactionContext provides the active session's model, pinned node-0 system prompt,
@@ -55,13 +57,41 @@ type CacheAwareContextManager struct {
 	keys  []string
 }
 
-var _ react.ContextManager = (*CacheAwareContextManager)(nil)
+var (
+	_ react.ContextManager        = (*CacheAwareContextManager)(nil)
+	_ react.RequestContextManager = (*CacheAwareContextManager)(nil)
+)
+
+// NewTwoTierContextManager wraps primary inside react.ToolResultPruner so oversized
+// older tool outputs are pruned first (Phase 1, pressure-gated no-op below budget)
+// before invoking Phase 2 prefix-reusing LLM summarization.
+func NewTwoTierContextManager(primary *CacheAwareContextManager) react.ContextManager {
+	return react.ToolResultPruner{
+		ThresholdBytes:     8192,
+		HeadBytes:          4096,
+		TailBytes:          1024,
+		ProtectRecentUnits: 2,
+		Fallback:           primary,
+	}
+}
 
 // Fit implements react.ContextManager. It leaves msgs untouched while total
 // estimated tokens stay within budget, avoiding premature cache invalidations.
 func (c *CacheAwareContextManager) Fit(ctx context.Context, system string, msgs []react.Message, budget int) ([]react.Message, error) {
-	if len(msgs) == 0 {
-		return msgs, nil
+	out, _, err := c.FitPrompt(ctx, react.PromptFitInput{
+		System: system,
+		Msgs:   msgs,
+		Budget: budget,
+	})
+	return out, err
+}
+
+// FitPrompt implements react.RequestContextManager. It anchors heuristic message
+// token estimates to provider-reported KnownPrefixTokens when available so compaction
+// tracks actual tokenization instead of drifting on byte/4 ratios.
+func (c *CacheAwareContextManager) FitPrompt(ctx context.Context, in react.PromptFitInput) ([]react.Message, bool, error) {
+	if len(in.Msgs) == 0 {
+		return in.Msgs, false, nil
 	}
 
 	sessionID := ""
@@ -69,26 +99,88 @@ func (c *CacheAwareContextManager) Fit(ctx context.Context, system string, msgs 
 		sessionID = rc.SessionID
 	}
 
-	cc := c.resolve(ctx, sessionID, system, budget)
+	cc := c.resolve(ctx, sessionID, in.System, in.Budget)
+	if len(cc.Tools) == 0 && len(in.Tools) > 0 {
+		cc.Tools = SortToolSpecs(in.Tools)
+	}
+	if cc.Model == "" && in.Model != "" {
+		cc.Model = in.Model
+	}
 	if cc.Budget <= 0 {
-		return msgs, nil
+		return in.Msgs, false, nil
 	}
 
-	overhead := react.EstimateText(cc.PinnedSystem) + estimateToolsTokens(cc.Tools)
-	avail := cc.Budget - overhead
-	us := splitMessageUnits(msgs)
-	total := 0
-	for _, u := range us {
-		total += u.tokens
-	}
+	us, avail, total := calibrateMessageUnits(in.Msgs, cc.PinnedSystem, cc.Tools, cc.Budget, in.KnownPrefixTokens, in.KnownPrefixMsgs)
 	if total <= avail {
-		return msgs, nil
+		return in.Msgs, false, nil
 	}
 	if avail <= 0 {
-		return windowMessages(msgs, us, avail), nil
+		out := windowMessages(in.Msgs, us, avail)
+		return out, len(out) < len(in.Msgs), nil
 	}
 
-	return c.compact(ctx, sessionID, cc, msgs, us, avail)
+	out, err := c.compact(ctx, sessionID, cc, in.Msgs, us, avail)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, len(out) < len(in.Msgs), nil
+}
+
+// calibrateMessageUnits computes message units and available/total token counts,
+// scaling heuristic estimates by KnownPrefixTokens when provider usage is known.
+func calibrateMessageUnits(msgs []react.Message, system string, tools []react.ToolSpec, budget, knownPrefixTokens, knownPrefixMsgs int) ([]msgUnit, int, int) {
+	us := splitMessageUnits(msgs)
+	overhead := react.EstimateText(system) + estimateToolsTokens(tools)
+
+	heurAllMsgs := 0
+	for _, u := range us {
+		heurAllMsgs += u.tokens
+	}
+
+	if knownPrefixTokens <= 0 || knownPrefixMsgs <= 0 || knownPrefixMsgs > len(msgs) {
+		return us, budget - overhead, heurAllMsgs
+	}
+
+	heurPrefixMsgs := 0
+	for i := range knownPrefixMsgs {
+		heurPrefixMsgs += react.EstimateTokens(msgs[i])
+	}
+	heurDelta := heurAllMsgs - heurPrefixMsgs
+	heurPrefix := overhead + heurPrefixMsgs
+
+	deltaScale := 1.0
+	if heurPrefix > 0 {
+		deltaScale = float64(knownPrefixTokens) / float64(heurPrefix)
+		if deltaScale < 0.5 {
+			deltaScale = 0.5
+		} else if deltaScale > 4.0 {
+			deltaScale = 4.0
+		}
+	}
+
+	calibratedPromptTotal := knownPrefixTokens + int(math.Round(float64(heurDelta)*deltaScale))
+	scaledOverhead := int(math.Round(float64(overhead) * deltaScale))
+	if scaledOverhead > knownPrefixTokens {
+		scaledOverhead = knownPrefixTokens
+	}
+	calibratedMsgTokens := max(0, calibratedPromptTotal-scaledOverhead)
+
+	msgScale := deltaScale
+	if heurAllMsgs > 0 {
+		msgScale = float64(calibratedMsgTokens) / float64(heurAllMsgs)
+	}
+
+	total := 0
+	for i := range us {
+		if us[i].tokens > 0 {
+			us[i].tokens = max(1, int(math.Round(float64(us[i].tokens)*msgScale)))
+		}
+		total += us[i].tokens
+	}
+	if calibratedMsgTokens > total {
+		total = calibratedMsgTokens
+	}
+	return us, budget - scaledOverhead, total
 }
 
 // ForceCompact immediately compacts msgs for an explicit /compact request,
@@ -355,9 +447,15 @@ func windowMessages(msgs []react.Message, us []msgUnit, avail int) []react.Messa
 	if total <= avail {
 		return msgs
 	}
+	// Apply hysteresis (0.7) so subsequent turns append onto a stable KV prefix
+	// instead of shifting the window on every turn.
+	target := avail
+	if avail > 0 {
+		target = int(0.7 * float64(avail))
+	}
 	keep := lastUserUnitIndex(msgs, us)
 	start := 0
-	for total > avail && start < keep {
+	for total > target && start < keep {
 		total -= us[start].tokens
 		start++
 	}

@@ -39,6 +39,7 @@ type TurnRequest struct {
 	Input            string
 	Parts            []react.Part
 	DefaultWorkspace string
+	Mode             string // Optional session mode override: "normal" | "plan"
 }
 
 // AgentInfo summarizes a loaded agent or sub-agent for inspection commands and APIs.
@@ -47,6 +48,7 @@ type AgentInfo struct {
 	Description string `json:"description"`
 	Profile     string `json:"profile"`
 	Subagent    bool   `json:"subagent"`
+	Fork        bool   `json:"fork,omitempty"`
 	IsDefault   bool   `json:"is_default"`
 	MemoryScope string `json:"memory_scope"`
 	Dir         string `json:"dir"`
@@ -58,12 +60,16 @@ const (
 	contextKeyPinnedSystem     = "clapbot.pinned_system"
 	contextKeySubagentReminder = "clapbot.subagent_reminder"
 	contextKeyProfile          = "clapbot.profile"
+	contextKeySessionMode      = "clapbot.session_mode"
 )
+
+type forkParentPinnedSystemKey struct{}
 
 type turnState struct {
 	req          TurnRequest
 	pinnedSystem string
 	profile      string
+	mode         string
 }
 
 // Engine is the central Clapbot runtime wrapping gosolu/react.Agent, SQLiteStore, Memory, Scheduler, and Bus.
@@ -232,7 +238,9 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 	}
 	sort.Strings(specNames)
 
+	resilienceOpts := ResilienceOptions(cfg)
 	var subagentTools []react.Tool
+	readOnlySubagents := make(map[string]bool)
 	infoByName := make(map[string]AgentInfo, len(specs))
 
 	for _, name := range specNames {
@@ -252,12 +260,21 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		subTools := SortTools(filterTools(buildToolsForSpec(cfg, saSpec, saMem, nil, nil, false), saSpec.Tools))
 		subSkillSources := filterSkillSources(baseSkillSources, saSpec.Skills)
 
+		useFork := saSpec.Fork && (strings.TrimSpace(saSpec.Profile) == "" || saProfile == mainProfile)
+		subRolePrompt := readPromptFileOrFallback(saSpec.Prompt, saFallback)
+
 		specCopy := saSpec
 		wsCopy := saWS
 		memCopy := saMem
 		var subAgentRef *react.Agent
 		subHooks := react.Hooks{
 			OnRunStart: func(ctx context.Context, rc *react.RunContext) error {
+				if parentPinned, ok := ctx.Value(forkParentPinnedSystemKey{}).(string); ok && parentPinned != "" {
+					// Forked run: preserve the parent's byte-identical node-0 system prompt
+					// and conversation prefix for Turn-1 KV cache hits.
+					rc.Set(contextKeyPinnedSystem, parentPinned)
+					return nil
+				}
 				skillsCat := ""
 				if subAgentRef != nil {
 					skillsCat = subAgentRef.SystemPrompt()
@@ -275,9 +292,9 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 					}
 				}
 				req.Tools = SortToolSpecs(req.Tools)
-				// Deterministically prepend the run's frozen runtime/time reminder to Messages[0]
-				// so req.System stays globally static across subagent runs while turns 1..N of a
-				// single subagent run remain exact append-extensions of one another.
+				// For isolated (non-forked) runs, deterministically prepend the run's frozen
+				// runtime/time reminder to Messages[0] so req.System stays globally static
+				// across subagent runs while turns 1..N remain exact append-extensions.
 				if rem, ok := rc.Get(contextKeySubagentReminder); ok {
 					if remStr, ok := rem.(string); ok && remStr != "" && len(req.Messages) > 0 && req.Messages[0].Role == react.RoleUser {
 						msgs := slices.Clone(req.Messages)
@@ -315,20 +332,35 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			react.WithHooks(subHooks),
 			react.WithMaxTurns(saSpec.MaxTurns),
 		}
+		if useFork && subRolePrompt != "" {
+			subOpts = append(subOpts, react.WithSystemPrompt(subRolePrompt))
+		}
 		if spillMW != nil {
 			subOpts = append(subOpts, react.WithToolMiddleware(spillMW))
 		}
+		subOpts = append(subOpts, resilienceOpts...)
 		subAgent, err := react.New(subOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("create subagent %q: %w", saSpec.Name, err)
 		}
 		subAgentRef = subAgent
-		subagentTools = append(subagentTools, subAgent.AsTool("subagent_"+saSpec.Name, saSpec.Description))
+		toolName := "subagent_" + saSpec.Name
+		var exposedTool react.Tool
+		if useFork {
+			exposedTool = wrapForkToolWithParentSystem(subAgent.AsForkTool(toolName, saSpec.Description))
+		} else {
+			exposedTool = subAgent.AsTool(toolName, saSpec.Description)
+		}
+		if allToolsReadOnly(subTools) {
+			readOnlySubagents[toolName] = true
+		}
+		subagentTools = append(subagentTools, exposedTool)
 		infoByName[saSpec.Name] = AgentInfo{
 			Name:        saSpec.Name,
 			Description: saSpec.Description,
 			Profile:     saProfile,
 			Subagent:    true,
+			Fork:        useFork,
 			MemoryScope: saSpec.Memory.Scope,
 			Dir:         saSpec.Dir,
 			ToolCount:   len(subAgent.Tools()),
@@ -340,7 +372,12 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 	mainTools = append(mainTools, subagentTools...)
 	mainTools = SortTools(filterTools(mainTools, defaultSpec.Tools))
 	mainSkillSources := filterSkillSources(baseSkillSources, defaultSpec.Skills)
-	mainPolicy := permissionPolicyFor(cfg.Permissions, defaultSpec.Permissions)
+	mainToolSpecs := make(map[string]react.ToolSpec, len(mainTools))
+	for _, t := range mainTools {
+		sp := t.Spec()
+		mainToolSpecs[sp.Name] = sp
+	}
+	mainPolicy := wrapPlanModePermissionPolicy(permissionPolicyFor(cfg.Permissions, defaultSpec.Permissions), readOnlySubagents)
 
 	hooks := react.Hooks{
 		OnRunStart: func(ctx context.Context, rc *react.RunContext) error {
@@ -348,12 +385,16 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			meta := ts.req
 			ws := meta.DefaultWorkspace
 			profile := ts.profile
+			mode := ts.mode
 			if sess, _ := eng.store.GetSession(ctx, rc.SessionID); sess != nil {
 				if sess.WorkspaceDir != "" {
 					ws = sess.WorkspaceDir
 				}
 				if profile == "" && sess.Profile != "" {
 					profile = sess.Profile
+				}
+				if mode == "" && sess.Mode != "" {
+					mode = sess.Mode
 				}
 			}
 			if ws == "" {
@@ -362,14 +403,18 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			if profile == "" {
 				profile = eng.defaultProfile()
 			}
+			if mode == "" {
+				mode = store.SessionModeNormal
+			}
 			rc.Set(cron.ContextKeyWorkspace, ws)
 			rc.Set(cron.ContextKeyChannel, meta.Channel)
 			rc.Set(cron.ContextKeyChatID, meta.ChatID)
 			rc.Set(contextKeyProfile, profile)
+			rc.Set(contextKeySessionMode, mode)
 			if ts.pinnedSystem != "" {
 				rc.Set(contextKeyPinnedSystem, ts.pinnedSystem)
 			}
-			slog.InfoContext(ctx, "run start", "agent", defaultSpec.Name, "session_id", rc.SessionID, "channel", meta.Channel, "workspace", ws)
+			slog.InfoContext(ctx, "run start", "agent", defaultSpec.Name, "session_id", rc.SessionID, "channel", meta.Channel, "workspace", ws, "mode", mode)
 			return nil
 		},
 		OnRunEnd: func(ctx context.Context, rc *react.RunContext, err error) {
@@ -430,6 +475,16 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			return nil
 		},
 		BeforeTool: func(ctx context.Context, rc *react.RunContext, call *react.ToolCall) (react.HookDecision, error) {
+			if isPlanModeActive(ctx, rc) {
+				sp, known := mainToolSpecs[call.Name]
+				if !isToolAllowedInPlanMode(call.Name, sp, known, readOnlySubagents) {
+					slog.InfoContext(ctx, "tool blocked by plan mode", "session_id", rc.SessionID, "tool", call.Name)
+					return react.HookDecision{
+						Action: react.HookDeny,
+						Reason: fmt.Sprintf("tool %q is blocked by Plan Mode (read-only). Use read-only exploration tools (read_file, list_dir, glob, grep, web_search, web_fetch, memory_read, memory_search), present your plan, or ask the user to run /plan off.", call.Name),
+					}, nil
+				}
+			}
 			slog.InfoContext(ctx, "invoke tool", "session_id", rc.SessionID, "tool", call.Name, "args", string(call.Arguments))
 			return react.HookDecision{Action: react.HookContinue}, nil
 		},
@@ -474,17 +529,18 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		react.WithProvider(router),
 		react.WithModel(mainProfile),
 		react.WithStore(st),
-		react.WithContextManager(eng.compactor, cfg.ContextBudget),
+		react.WithContextManager(NewTwoTierContextManager(eng.compactor), cfg.ContextBudget),
 		react.WithPersistCompaction(),
 		react.WithPermission(mainPolicy, react.AlwaysApprove()),
 		react.WithTools(mainTools...),
 		react.WithSkillSources(mainSkillSources...),
-		react.WithHooks(hooks),
+		react.WithHooks(hooks, UserCommandHooks(cfg.Hooks)),
 		react.WithMaxTurns(defaultSpec.MaxTurns),
 	}
 	if spillMW != nil {
 		agentOpts = append(agentOpts, react.WithToolMiddleware(spillMW))
 	}
+	agentOpts = append(agentOpts, resilienceOpts...)
 	if len(cfg.MCPServers) > 0 {
 		agentOpts = append(agentOpts, react.WithPlugins(mcp.NewPlugin(cfg.MCPServers)))
 	}
@@ -580,22 +636,26 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			workerMW = append(workerMW, spillMW)
 		}
 		workerRunner := executor.NewWorkerRunner(executor.Config{
-			Engine:     saEng,
-			Repos:      st,
-			Provider:   router,
-			Model:      mainProfile,
-			Store:      st,
-			WorkRoot:   cfg.Layout.WorkDir(),
-			PrepareCmd: cfg.SuperAgent.PrepareCommand,
-			MaxSlots:   cfg.SuperAgent.MaxSlots,
-			Middleware: workerMW,
+			Engine:        saEng,
+			Repos:         st,
+			Provider:      router,
+			Model:         mainProfile,
+			Store:         st,
+			WorkRoot:      cfg.Layout.WorkDir(),
+			PrepareCmd:    cfg.SuperAgent.PrepareCommand,
+			MaxSlots:      cfg.SuperAgent.MaxSlots,
+			ContextBudget: cfg.ContextBudget,
+			Middleware:    workerMW,
+			ExtraOptions:  resilienceOpts,
 		})
 
 		orch, err := orchestrator.New(orchestrator.Config{
-			Engine:   saEng,
-			Provider: router,
-			Model:    mainProfile,
-			Store:    st,
+			Engine:        saEng,
+			Provider:      router,
+			Model:         mainProfile,
+			Store:         st,
+			ContextBudget: cfg.ContextBudget,
+			ExtraOptions:  resilienceOpts,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("create orchestrator: %w", err)
@@ -634,12 +694,13 @@ func buildToolsForSpec(cfg *config.Config, spec *agents.Spec, mem *memory.Manage
 	if ws == "" {
 		ws = cfg.Workspace()
 	}
+	extraRead := builtin.WithExtraReadDirs(cfg.Layout.SpillsDir())
 	var out []react.Tool
 	if isMain {
-		out = append(out, builtin.NewFilesystem(ws, builtin.WithBaseDirFunc(workspaceFromRunContext))...)
+		out = append(out, builtin.NewFilesystem(ws, builtin.WithBaseDirFunc(workspaceFromRunContext), extraRead)...)
 		out = append(out, builtin.Shell(builtin.WithWorkDir(ws), builtin.WithWorkDirFunc(workspaceFromRunContext)))
 	} else {
-		out = append(out, builtin.NewFilesystem(ws)...)
+		out = append(out, builtin.NewFilesystem(ws, extraRead)...)
 		out = append(out, builtin.Shell(builtin.WithWorkDir(ws)))
 	}
 	if mem != nil {
@@ -822,13 +883,14 @@ func (e *Engine) SetClock(fn func() time.Time) {
 	}
 }
 
-func (e *Engine) setTurnState(sessionID string, req TurnRequest, pinnedSystem, profile string) {
+func (e *Engine) setTurnState(sessionID string, req TurnRequest, pinnedSystem, profile, mode string) {
 	e.turnMetaMu.Lock()
 	defer e.turnMetaMu.Unlock()
 	e.turnMeta[sessionID] = turnState{
 		req:          req,
 		pinnedSystem: pinnedSystem,
 		profile:      profile,
+		mode:         mode,
 	}
 }
 
@@ -893,13 +955,14 @@ func (e *Engine) StreamTurn(ctx context.Context, req TurnRequest) iter.Seq2[reac
 		if ch == "" {
 			ch = "cli"
 		}
-		pinnedSystem, err := e.promptCoord.PrepareTurn(ctx, sess.ID, sess.WorkspaceDir, ch)
+		mode := effectiveTurnMode(sess.Mode, req.Mode)
+		pinnedSystem, err := e.promptCoord.PrepareTurnWithMode(ctx, sess.ID, sess.WorkspaceDir, ch, mode)
 		if err != nil {
 			slog.ErrorContext(ctx, "stream turn failed to prepare prompt state", "error", err)
 			yield(react.Event{Type: react.EventError, Err: err}, err)
 			return
 		}
-		e.setTurnState(sess.ID, req, pinnedSystem, sess.Profile)
+		e.setTurnState(sess.ID, req, pinnedSystem, sess.Profile, mode)
 
 		runOpts := []react.RunOption{
 			react.WithRunModel(sess.Profile),
@@ -951,12 +1014,13 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest) (*react.Result, C
 	if ch == "" {
 		ch = "cli"
 	}
-	pinnedSystem, err := e.promptCoord.PrepareTurn(ctx, sess.ID, sess.WorkspaceDir, ch)
+	mode := effectiveTurnMode(sess.Mode, req.Mode)
+	pinnedSystem, err := e.promptCoord.PrepareTurnWithMode(ctx, sess.ID, sess.WorkspaceDir, ch, mode)
 	if err != nil {
 		slog.ErrorContext(ctx, "run turn failed to prepare prompt state", "error", err)
 		return nil, CommandResult{}, err
 	}
-	e.setTurnState(sess.ID, req, pinnedSystem, sess.Profile)
+	e.setTurnState(sess.ID, req, pinnedSystem, sess.Profile, mode)
 
 	runOpts := []react.RunOption{
 		react.WithRunModel(sess.Profile),

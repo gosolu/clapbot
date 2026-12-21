@@ -2,7 +2,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/gosolu/clapbot/internal/config"
@@ -200,6 +204,16 @@ func TestBuildProviderAllTypes(t *testing.T) {
 			wantName: "opencode-go",
 		},
 		{
+			name:     "openrouter",
+			cfg:      config.ProfileConfig{Provider: "openrouter", APIKey: "k"},
+			wantName: "openrouter",
+		},
+		{
+			name:     "openrouter responses wire api",
+			cfg:      config.ProfileConfig{Provider: "openrouter", APIKey: "k", WireAPI: "responses"},
+			wantName: "openrouter",
+		},
+		{
 			name:     "mock",
 			cfg:      config.ProfileConfig{Provider: "mock"},
 			wantName: "mock",
@@ -248,7 +262,7 @@ func (s *spyProvider) Stream(_ context.Context, req *react.Request) iter.Seq2[re
 	}
 }
 
-func TestRouterConsecutiveUserMergeAndProviderCacheControls(t *testing.T) {
+func TestRouterConsecutiveUserMergeAndReasoningEffort(t *testing.T) {
 	cfg := &config.Config{DefaultProfile: "deepseek", Profiles: map[string]config.ProfileConfig{}}
 	r, err := NewRouter(cfg)
 	if err != nil {
@@ -256,14 +270,11 @@ func TestRouterConsecutiveUserMergeAndProviderCacheControls(t *testing.T) {
 	}
 
 	dsSpy := &spyProvider{name: "deepseek"}
-	antSpy := &spyProvider{name: "anthropic"}
-	oaiSpy := &spyProvider{name: "openai"}
-	oaiCustomSpy := &spyProvider{name: "openai"}
-
-	r.RegisterProfile("deepseek", config.ProfileConfig{Provider: "deepseek", Model: "deepseek-reasoner"}, dsSpy)
-	r.RegisterProfile("anthropic", config.ProfileConfig{Provider: "anthropic", Model: "claude-sonnet-4-5"}, antSpy)
-	r.RegisterProfile("openai", config.ProfileConfig{Provider: "openai", Model: "gpt-4o"}, oaiSpy)
-	r.RegisterProfile("openai-proxy", config.ProfileConfig{Provider: "openai", Model: "gpt-4o", BaseURL: "https://proxy.example.com/v1"}, oaiCustomSpy)
+	r.RegisterProfile("deepseek", config.ProfileConfig{
+		Provider:        "deepseek",
+		Model:           "deepseek-reasoner",
+		ReasoningEffort: "high",
+	}, dsSpy)
 
 	ctx := react.WithRunContext(t.Context(), &react.RunContext{SessionID: "sess_42"})
 	baseMsgs := []react.Message{
@@ -274,7 +285,6 @@ func TestRouterConsecutiveUserMergeAndProviderCacheControls(t *testing.T) {
 		{Role: react.RoleUser, Content: []react.Part{react.TextPart("Look at this"), react.ImageURLPart("https://example.com/a.png")}},
 	}
 
-	// 1. DeepSeek: consecutive user messages merged, no unknown Extra fields injected.
 	if _, err := r.Generate(ctx, &react.Request{Model: "deepseek", System: "SYS", Messages: baseMsgs}); err != nil {
 		t.Fatalf("Generate deepseek: %v", err)
 	}
@@ -287,36 +297,156 @@ func TestRouterConsecutiveUserMergeAndProviderCacheControls(t *testing.T) {
 	if len(dsSpy.last.Messages[2].Content) != 2 || dsSpy.last.Messages[2].Content[1].Type != react.PartImage {
 		t.Fatalf("expected image part preserved in merged message, got: %+v", dsSpy.last.Messages[2].Content)
 	}
+	if dsSpy.last.ReasoningEffort != react.ReasoningEffortHigh {
+		t.Fatalf("expected ReasoningEffort=high, got %q", dsSpy.last.ReasoningEffort)
+	}
 	if len(dsSpy.last.Extra) != 0 {
 		t.Fatalf("expected clean Extra for deepseek, got: %+v", dsSpy.last.Extra)
 	}
+}
 
-	// 2. Anthropic: system wrapped with cache_control ephemeral.
-	if _, err := r.Generate(ctx, &react.Request{Model: "anthropic", System: "STATIC_SYS", Messages: []react.Message{react.UserText("hi")}}); err != nil {
-		t.Fatalf("Generate anthropic: %v", err)
-	}
-	sysBlocks, ok := antSpy.last.Extra["system"].([]map[string]any)
-	if !ok || len(sysBlocks) != 1 || sysBlocks[0]["text"] != "STATIC_SYS" {
-		t.Fatalf("expected anthropic system cache_control block, got: %#v", antSpy.last.Extra["system"])
-	}
-	cc, ok := sysBlocks[0]["cache_control"].(map[string]string)
-	if !ok || cc["type"] != "ephemeral" {
-		t.Fatalf("expected ephemeral cache_control, got: %#v", sysBlocks[0]["cache_control"])
-	}
+func TestRouterNativeProviderCacheControlsAndHeaders(t *testing.T) {
+	t.Run("anthropic native prompt cache with ttl", func(t *testing.T) {
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`))
+		}))
+		defer srv.Close()
 
-	// 3. Official OpenAI: prompt_cache_key set from RunContext.SessionID.
-	if _, err := r.Generate(ctx, &react.Request{Model: "openai", System: "SYS", Messages: []react.Message{react.UserText("hi")}}); err != nil {
-		t.Fatalf("Generate openai: %v", err)
-	}
-	if got := oaiSpy.last.Extra["prompt_cache_key"]; got != "clapbot:sess_42" {
-		t.Fatalf("expected prompt_cache_key=clapbot:sess_42, got %#v", got)
-	}
+		r, err := NewRouter(&config.Config{
+			DefaultProfile: "ant",
+			Profiles: map[string]config.ProfileConfig{
+				"ant": {
+					Provider: "anthropic",
+					Model:    "claude-sonnet-4-5",
+					APIKey:   "test-key",
+					BaseURL:  srv.URL,
+					CacheTTL: "1h",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		_, err = r.Generate(t.Context(), &react.Request{
+			Model:    "ant",
+			System:   "STATIC_SYS",
+			Messages: []react.Message{react.UserText("hi")},
+		})
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		sysBlocks, ok := gotBody["system"].([]any)
+		if !ok || len(sysBlocks) == 0 {
+			t.Fatalf("expected structured system blocks with cache_control, got %#v", gotBody["system"])
+		}
+		blk, _ := sysBlocks[0].(map[string]any)
+		cc, _ := blk["cache_control"].(map[string]any)
+		if cc["type"] != "ephemeral" || cc["ttl"] != "1h" {
+			t.Fatalf("expected ephemeral 1h cache_control, got %#v", cc)
+		}
+	})
 
-	// 4. Custom OpenAI proxy: must NOT inject prompt_cache_key.
-	if _, err := r.Generate(ctx, &react.Request{Model: "openai-proxy", System: "SYS", Messages: []react.Message{react.UserText("hi")}}); err != nil {
-		t.Fatalf("Generate openai-proxy: %v", err)
-	}
-	if _, exists := oaiCustomSpy.last.Extra["prompt_cache_key"]; exists {
-		t.Fatalf("custom OpenAI base URL should not receive prompt_cache_key, got %#v", oaiCustomSpy.last.Extra)
-	}
+	t.Run("deepseek session affinity header", func(t *testing.T) {
+		var gotHeader string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHeader = r.Header.Get("x-deepseek-harness-session-id")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"cmpl_1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`))
+		}))
+		defer srv.Close()
+
+		r, err := NewRouter(&config.Config{
+			DefaultProfile: "ds",
+			Profiles: map[string]config.ProfileConfig{
+				"ds": {
+					Provider: "deepseek",
+					Model:    "deepseek-chat",
+					APIKey:   "test-key",
+					BaseURL:  srv.URL,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		ctx := react.WithRunContext(t.Context(), &react.RunContext{SessionID: "sess_ds_99"})
+		if _, err := r.Generate(ctx, &react.Request{Model: "ds", Messages: []react.Message{react.UserText("hi")}}); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if gotHeader != "sess_ds_99" {
+			t.Fatalf("expected x-deepseek-harness-session-id=sess_ds_99, got %q", gotHeader)
+		}
+	})
+
+	t.Run("openrouter attribution headers and env key", func(t *testing.T) {
+		t.Setenv("OPENROUTER_API_KEY", "or-env-key")
+		var gotReferer, gotTitle, gotCats, gotAuth string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotReferer = r.Header.Get("HTTP-Referer")
+			gotTitle = r.Header.Get("X-OpenRouter-Title")
+			gotCats = r.Header.Get("X-OpenRouter-Categories")
+			gotAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"cmpl_1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`))
+		}))
+		defer srv.Close()
+
+		r, err := NewRouter(&config.Config{
+			DefaultProfile: "or",
+			Profiles: map[string]config.ProfileConfig{
+				"or": {
+					Provider:   "openrouter",
+					Model:      "openrouter/auto",
+					BaseURL:    srv.URL,
+					Referer:    "https://clapbot.local",
+					Title:      "Clapbot Dev",
+					Categories: []string{"cli-agent", "programming"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		if _, err := r.Generate(t.Context(), &react.Request{Model: "or", Messages: []react.Message{react.UserText("hi")}}); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if gotAuth != "Bearer or-env-key" {
+			t.Fatalf("Authorization = %q, want Bearer or-env-key", gotAuth)
+		}
+		if gotReferer != "https://clapbot.local" || gotTitle != "Clapbot Dev" || gotCats != "cli-agent,programming" {
+			t.Fatalf("unexpected openrouter headers: referer=%q title=%q cats=%q", gotReferer, gotTitle, gotCats)
+		}
+	})
+
+	t.Run("router preserves classified ErrContextOverflow", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"This model's maximum context length is 8192 tokens","code":"context_length_exceeded"}}`))
+		}))
+		defer srv.Close()
+
+		r, err := NewRouter(&config.Config{
+			DefaultProfile: "oai",
+			Profiles: map[string]config.ProfileConfig{
+				"oai": {
+					Provider: "openai",
+					Model:    "gpt-4o",
+					APIKey:   "test-key",
+					BaseURL:  srv.URL,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		_, err = r.Generate(t.Context(), &react.Request{Model: "oai", Messages: []react.Message{react.UserText("hi")}})
+		if !errors.Is(err, react.ErrContextOverflow) {
+			t.Fatalf("expected errors.Is(err, react.ErrContextOverflow), got %v", err)
+		}
+	})
 }

@@ -95,6 +95,13 @@ func (p *PromptCoordinator) skillsCatalog() string {
 // It returns the byte-identical pinned system prompt to send in req.System for
 // every ReAct step of this turn.
 func (p *PromptCoordinator) PrepareTurn(ctx context.Context, sessionID, workspaceDir, channel string) (string, error) {
+	return p.PrepareTurnWithMode(ctx, sessionID, workspaceDir, channel, "")
+}
+
+// PrepareTurnWithMode is like PrepareTurn but also includes the active session
+// execution mode (such as "plan") in the diff-gated runtime context block so
+// toggling Plan Mode never invalidates the node-0 pinned system prompt.
+func (p *PromptCoordinator) PrepareTurnWithMode(ctx context.Context, sessionID, workspaceDir, channel, mode string) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -102,7 +109,7 @@ func (p *PromptCoordinator) PrepareTurn(ctx context.Context, sessionID, workspac
 	sections := p.memory.SnapshotSystemSections(
 		p.promptFile, p.soulFile, p.userFile, workspaceDir, p.fallbackPrompt, p.skillsCatalog(),
 	)
-	runtimeText, runtimeDigest := memory.RenderRuntimeContext(p.agentName, workspaceDir, channel, sessionID)
+	runtimeText, runtimeDigest := memory.RenderRuntimeContextWithMode(p.agentName, workspaceDir, channel, sessionID, mode)
 
 	if p.store == nil || sessionID == "" {
 		return memory.RenderSections(sections), nil
