@@ -231,3 +231,51 @@ func TestConfigExampleTOML(t *testing.T) {
 		t.Errorf("expected at least 4 profiles, got %d", len(cfg.Profiles))
 	}
 }
+
+func TestFxEmbedConfigDefaultsAndOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load default failed: %v", err)
+	}
+	if cfg.FxEmbed.IsEnabled() {
+		t.Fatalf("expected FxEmbed to be disabled by default (opt-in)")
+	}
+	if got := cfg.FxEmbed.EffectiveTwitterBaseURL(); got != DefaultFxTwitterBaseURL {
+		t.Fatalf("unexpected default TwitterBaseURL: %q", got)
+	}
+	if got := cfg.FxEmbed.EffectiveBlueskyBaseURL(); got != DefaultFxBlueskyBaseURL {
+		t.Fatalf("unexpected default BlueskyBaseURL: %q", got)
+	}
+
+	custom := `
+default_agent = "main"
+default_profile = "default"
+
+[profiles.default]
+provider = "openai"
+model = "gpt-4o"
+api_key = "test"
+
+[fxembed]
+enabled = true
+twitter_base_url = "https://fx.internal.example/"
+bluesky_base_url = "https://bsky.internal.example/"
+`
+	if err := os.WriteFile(filepath.Join(tmp, "config.toml"), []byte(custom), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load custom failed: %v", err)
+	}
+	if !reloaded.FxEmbed.IsEnabled() {
+		t.Fatalf("expected FxEmbed to be enabled when enabled=true")
+	}
+	if got := reloaded.FxEmbed.EffectiveTwitterBaseURL(); got != "https://fx.internal.example" {
+		t.Fatalf("unexpected TwitterBaseURL: %q", got)
+	}
+	if got := reloaded.FxEmbed.EffectiveBlueskyBaseURL(); got != "https://bsky.internal.example" {
+		t.Fatalf("unexpected BlueskyBaseURL: %q", got)
+	}
+}

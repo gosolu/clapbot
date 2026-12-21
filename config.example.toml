@@ -197,6 +197,16 @@ search_provider = "duckduckgo"
 # fetch_api_key = "${DEEPSEEK_API_KEY}"  # Optional override for DeepSeek Fetch API
 
 # ------------------------------------------------------------------------------
+# FxEmbed Social Tools (X/Twitter & Bluesky API v2 — https://docs.fxembed.com/)
+# Opt-in (disabled by default, ReadOnly). Set enabled = true to expose twitter_*
+# and bluesky_* tools. Override base URLs for self-hosted FxEmbed instances.
+# ------------------------------------------------------------------------------
+# [fxembed]
+# enabled = false
+# twitter_base_url = "https://api.fxtwitter.com"
+# bluesky_base_url = "https://api.fxbsky.app"
+
+# ------------------------------------------------------------------------------
 # Runtime Resilience (powered by gosolu/react v0.2.3)
 # ------------------------------------------------------------------------------
 [resilience]

@@ -133,6 +133,7 @@ clapbot/
 │   │   ├── builtin/builtin.go        # Filesystem (read_file with ranges/spill access, write_file, edit_file with replace_all, list_dir) & hardened shell
 │   │   ├── builtin/search.go         # Pure-Go ReadOnly workspace search tools (glob with **, grep with regex/literal/context)
 │   │   ├── web/web.go                # web_fetch (HTML-to-Markdown, DeepSeek) & web_search (DuckDuckGo, Brave, Tavily, DeepSeek)
+│   │   ├── fxembed/                  # FxEmbed API v2 ReadOnly tools (twitter_* and bluesky_* search, status, profile, timeline, trends)
 │   │   ├── cron/scheduler.go         # Persistent cron & one-shot timer scheduler + schedule_* tools
 │   │   └── channel/channel.go        # channel_send_message & channel_send_file tools
 │   ├── mcp/

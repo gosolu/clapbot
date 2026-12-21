@@ -570,3 +570,106 @@ func TestEnginePerSessionWorkspaceScoping(t *testing.T) {
 		t.Fatalf("StreamTurn output = %q, want %q", streamOut, "done stream")
 	}
 }
+
+func TestEngineFxEmbedToolsRegistrationAndToggle(t *testing.T) {
+	expectedTools := []string{
+		"twitter_search",
+		"twitter_status",
+		"twitter_profile",
+		"twitter_timeline",
+		"twitter_trends",
+		"bluesky_search",
+		"bluesky_status",
+		"bluesky_profile",
+		"bluesky_timeline",
+		"bluesky_trends",
+	}
+
+	t.Run("disabled by default (opt-in)", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfg, err := config.Load(tmp)
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		router, err := provider.NewRouter(cfg)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, mock.New(mock.Text("ok")))
+
+		eng, err := NewEngine(cfg, nil, st, router)
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		for _, sp := range eng.Agent().Tools() {
+			if strings.HasPrefix(sp.Name, "twitter_") || strings.HasPrefix(sp.Name, "bluesky_") {
+				t.Errorf("expected %q to be omitted by default when fxembed.enabled is false", sp.Name)
+			}
+		}
+	})
+
+	t.Run("enabled via fxembed.enabled=true and ReadOnly", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfg, err := config.Load(tmp)
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		cfg.FxEmbed.Enabled = true
+
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		router, err := provider.NewRouter(cfg)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		router.RegisterProfile("default", config.ProfileConfig{Provider: "mock", Model: "mock-1"}, mock.New(mock.Text("ok")))
+
+		eng, err := NewEngine(cfg, nil, st, router)
+		if err != nil {
+			t.Fatalf("NewEngine: %v", err)
+		}
+		defer func() { _ = eng.Close() }()
+
+		specByName := make(map[string]react.ToolSpec)
+		for _, sp := range eng.Agent().Tools() {
+			specByName[sp.Name] = sp
+		}
+		for _, name := range expectedTools {
+			sp, ok := specByName[name]
+			if !ok {
+				t.Errorf("expected tool %q to be registered when fxembed.enabled=true", name)
+				continue
+			}
+			if !sp.Annotations.ReadOnly || sp.Annotations.Destructive {
+				t.Errorf("expected %q to be ReadOnly and non-destructive, got %+v", name, sp.Annotations)
+			}
+		}
+
+		// Researcher sub-agent should receive twitter_* and bluesky_* and remain read-only.
+		var foundResearcher bool
+		for _, info := range eng.Agents() {
+			if info.Name == "researcher" {
+				foundResearcher = true
+				if info.ToolCount < 16 {
+					t.Errorf("expected researcher to include web_*, twitter_*, bluesky_*, memory_*, read tools; got tool_count=%d", info.ToolCount)
+				}
+			}
+		}
+		if !foundResearcher {
+			t.Fatalf("expected researcher agent info")
+		}
+	})
+}

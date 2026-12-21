@@ -23,6 +23,7 @@ type Config struct {
 	Permissions    PermissionsConfig          `toml:"permissions"`
 	Channels       ChannelsConfig             `toml:"channels"`
 	Web            WebConfig                  `toml:"web"`
+	FxEmbed        FxEmbedConfig              `toml:"fxembed,omitempty"`
 	Mode           string                     `toml:"mode,omitempty"` // chat | superagent (default: chat)
 	SuperAgent     SuperAgentConfig           `toml:"superagent,omitempty"`
 	PromptCache    PromptCacheConfig          `toml:"prompt_cache,omitempty"`
@@ -251,6 +252,42 @@ type WebConfig struct {
 	SearchAPIKey   string `toml:"search_api_key,omitempty"`
 	FetchProvider  string `toml:"fetch_provider,omitempty"` // direct | deepseek
 	FetchAPIKey    string `toml:"fetch_api_key,omitempty"`
+}
+
+const (
+	// DefaultFxTwitterBaseURL is the public FxEmbed API v2 host for X/Twitter.
+	DefaultFxTwitterBaseURL = "https://api.fxtwitter.com"
+	// DefaultFxBlueskyBaseURL is the public FxEmbed API v2 host for Bluesky.
+	DefaultFxBlueskyBaseURL = "https://api.fxbsky.app"
+)
+
+// FxEmbedConfig configures the FxTwitter and FxBluesky social tools (https://docs.fxembed.com/).
+// Tools are opt-in and disabled by default; set enabled = true to register twitter_* and bluesky_* tools.
+type FxEmbedConfig struct {
+	Enabled        bool   `toml:"enabled,omitempty"`          // default: false (opt-in)
+	TwitterBaseURL string `toml:"twitter_base_url,omitempty"` // default: https://api.fxtwitter.com
+	BlueskyBaseURL string `toml:"bluesky_base_url,omitempty"` // default: https://api.fxbsky.app
+}
+
+// IsEnabled reports whether FxEmbed social tools (twitter_* and bluesky_*) are enabled.
+func (f FxEmbedConfig) IsEnabled() bool {
+	return f.Enabled
+}
+
+// EffectiveTwitterBaseURL returns the configured FxTwitter API base URL without trailing slash.
+func (f FxEmbedConfig) EffectiveTwitterBaseURL() string {
+	if u := strings.TrimSpace(f.TwitterBaseURL); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return DefaultFxTwitterBaseURL
+}
+
+// EffectiveBlueskyBaseURL returns the configured FxBluesky API base URL without trailing slash.
+func (f FxEmbedConfig) EffectiveBlueskyBaseURL() string {
+	if u := strings.TrimSpace(f.BlueskyBaseURL); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return DefaultFxBlueskyBaseURL
 }
 
 // MCPServerConfig configures an external MCP server over stdio or HTTP/SSE.

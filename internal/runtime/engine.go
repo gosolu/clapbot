@@ -25,6 +25,7 @@ import (
 	"github.com/gosolu/clapbot/internal/tools/builtin"
 	"github.com/gosolu/clapbot/internal/tools/channel"
 	"github.com/gosolu/clapbot/internal/tools/cron"
+	"github.com/gosolu/clapbot/internal/tools/fxembed"
 	"github.com/gosolu/clapbot/internal/tools/web"
 	builtin_skills "github.com/gosolu/clapbot/skills/builtin"
 	"github.com/gosolu/react"
@@ -481,7 +482,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 					slog.InfoContext(ctx, "tool blocked by plan mode", "session_id", rc.SessionID, "tool", call.Name)
 					return react.HookDecision{
 						Action: react.HookDeny,
-						Reason: fmt.Sprintf("tool %q is blocked by Plan Mode (read-only). Use read-only exploration tools (read_file, list_dir, glob, grep, web_search, web_fetch, memory_read, memory_search), present your plan, or ask the user to run /plan off.", call.Name),
+						Reason: fmt.Sprintf("tool %q is blocked by Plan Mode (read-only). Use read-only exploration tools (read_file, list_dir, glob, grep, web_search, web_fetch, twitter_*, bluesky_*, memory_read, memory_search), present your plan, or ask the user to run /plan off.", call.Name),
 					}, nil
 				}
 			}
@@ -707,6 +708,9 @@ func buildToolsForSpec(cfg *config.Config, spec *agents.Spec, mem *memory.Manage
 		out = append(out, mem.Tools()...)
 	}
 	out = append(out, web.Tools(web.WithConfig(cfg.Web))...)
+	if cfg.FxEmbed.IsEnabled() {
+		out = append(out, fxembed.Tools(fxembed.WithConfig(cfg.FxEmbed))...)
+	}
 	if isMain {
 		if sched != nil {
 			out = append(out, sched.Tools()...)

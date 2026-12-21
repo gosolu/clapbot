@@ -39,7 +39,7 @@ func TestLoadAllAndValidateDefaults(t *testing.T) {
 	if resSpec == nil || !resSpec.Subagent || resSpec.MaxTurns != 15 {
 		t.Fatalf("unexpected researcher spec: %+v", resSpec)
 	}
-	if !resSpec.Tools.Permits("web_search") || !resSpec.Tools.Permits("read_file") || resSpec.Tools.Permits("shell") {
+	if !resSpec.Tools.Permits("web_search") || !resSpec.Tools.Permits("twitter_search") || !resSpec.Tools.Permits("bluesky_search") || !resSpec.Tools.Permits("read_file") || resSpec.Tools.Permits("shell") {
 		t.Fatalf("unexpected researcher tool filter behavior: %+v", resSpec.Tools)
 	}
 }

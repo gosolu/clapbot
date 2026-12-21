@@ -20,7 +20,7 @@ You are powered by the gosolu/react agent engine and connected across CLI, Teleg
 const DefaultResearcherPromptMD = `# Researcher Sub-Agent
 
 You are **researcher**, a specialized research sub-agent of Clapbot.
-Find relevant facts using web search, web fetch, file reading, and memory search, and synthesize clear, cited summaries.
+Find relevant facts using web search, web fetch, social lookups (X/Twitter and Bluesky), file reading, and memory search, and synthesize clear, cited summaries.
 `
 
 const DefaultCoderPromptMD = `# Coder Sub-Agent
@@ -56,7 +56,7 @@ subagent    = true
 fork        = false
 
 [tools]
-allow = ["read_file", "list_dir", "glob", "grep", "web_*", "memory_*"]
+allow = ["read_file", "list_dir", "glob", "grep", "web_*", "twitter_*", "bluesky_*", "memory_*"]
 deny  = []
 
 [skills]
@@ -171,6 +171,11 @@ search_provider = "duckduckgo" # duckduckgo | brave | tavily | deepseek
 search_api_key = ""
 fetch_provider = ""            # direct | deepseek (defaults to deepseek when search_provider = "deepseek")
 fetch_api_key = ""
+
+# [fxembed]
+# enabled = false                                # Opt-in: set true to enable twitter_* and bluesky_* tools
+# twitter_base_url = "https://api.fxtwitter.com" # Optional self-hosted FxTwitter API v2 URL
+# bluesky_base_url = "https://api.fxbsky.app"    # Optional self-hosted FxBluesky API v2 URL
 
 [mcp_servers]
 # [mcp_servers.example]
