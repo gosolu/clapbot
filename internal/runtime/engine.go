@@ -27,7 +27,6 @@ import (
 	"github.com/gosolu/clapbot/internal/tools/cron"
 	"github.com/gosolu/clapbot/internal/tools/fxembed"
 	"github.com/gosolu/clapbot/internal/tools/web"
-	builtin_skills "github.com/gosolu/clapbot/skills/builtin"
 	"github.com/gosolu/react"
 	"github.com/gosolu/xslog"
 )
@@ -75,18 +74,20 @@ type turnState struct {
 
 // Engine is the central Clapbot runtime wrapping gosolu/react.Agent, SQLiteStore, Memory, Scheduler, and Bus.
 type Engine struct {
-	cfg         *config.Config
-	specs       map[string]*agents.Spec
-	defaultSpec *agents.Spec
-	agentInfos  []AgentInfo
-	store       *store.SQLiteStore
-	router      *provider.Router
-	memory      *memory.Manager
-	scheduler   *cron.Scheduler
-	bus         *Bus
-	agent       *react.Agent
-	compactor   *CacheAwareContextManager
-	promptCoord *PromptCoordinator
+	cfg          *config.Config
+	specs        map[string]*agents.Spec
+	defaultSpec  *agents.Spec
+	agentInfos   []AgentInfo
+	store        *store.SQLiteStore
+	router       *provider.Router
+	memory       *memory.Manager
+	scheduler    *cron.Scheduler
+	bus          *Bus
+	agent        *react.Agent
+	skills       *skillLoader
+	skillLoaders map[string]*skillLoader
+	compactor    *CacheAwareContextManager
+	promptCoord  *PromptCoordinator
 
 	saEngine *superagent.Engine
 	saPolicy *superagent.DynamicPolicyProvider
@@ -142,15 +143,18 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 	}
 
 	eng := &Engine{
-		cfg:         cfg,
-		specs:       specs,
-		defaultSpec: defaultSpec,
-		store:       st,
-		router:      router,
-		memory:      memoryFor(defaultSpec),
-		bus:         bus,
-		turnMeta:    map[string]turnState{},
+		cfg:          cfg,
+		specs:        specs,
+		defaultSpec:  defaultSpec,
+		store:        st,
+		router:       router,
+		memory:       memoryFor(defaultSpec),
+		bus:          bus,
+		skillLoaders: map[string]*skillLoader{},
+		turnMeta:     map[string]turnState{},
 	}
+	eng.skills = newSkillLoader(cfg, eng.defaultWorkspace(), defaultSpec.Skills)
+	eng.skillLoaders[defaultSpec.Name] = eng.skills
 
 	eng.scheduler = cron.NewScheduler(st, eng.onScheduledTrigger)
 
@@ -159,20 +163,15 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 
 	timeRefresh := time.Duration(cfg.PromptCache.TimeRefreshMinutes) * time.Minute
 	eng.promptCoord = NewPromptCoordinator(PromptCoordinatorConfig{
-		Store:          st,
-		Memory:         eng.memory,
-		PromptFile:     defaultSpec.Prompt,
-		SoulFile:       defaultSpec.Soul,
-		UserFile:       cfg.Layout.UserFile(),
-		AgentName:      defaultSpec.Name,
-		FallbackPrompt: mainFallback,
-		SkillsCatalogFunc: func() string {
-			if eng.agent != nil {
-				return eng.agent.SystemPrompt()
-			}
-			return ""
-		},
-		TimeRefreshInterval: timeRefresh,
+		Store:                st,
+		Memory:               eng.memory,
+		PromptFile:           defaultSpec.Prompt,
+		SoulFile:             defaultSpec.Soul,
+		UserFile:             cfg.Layout.UserFile(),
+		AgentName:            defaultSpec.Name,
+		FallbackPrompt:       mainFallback,
+		SkillsCatalogForFunc: eng.skills.Catalog,
+		TimeRefreshInterval:  timeRefresh,
 	})
 
 	eng.compactor = &CacheAwareContextManager{
@@ -221,18 +220,6 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		spillMW = SpillMiddleware(cfg.Layout.SpillsDir(), cfg.PromptCache.SpillMaxBytes, "read_file")
 	}
 
-	baseSkillSources := []react.SkillSource{
-		builtin_skills.SkillSource(),
-		react.SkillDir(cfg.Layout.SkillsDir()),
-	}
-	for _, dir := range cfg.Layout.ExtraSkillsDirs() {
-		baseSkillSources = append(baseSkillSources, react.SkillDir(dir))
-	}
-	baseSkillSources = append(baseSkillSources, react.SkillDir(filepath.Join(cfg.Workspace(), ".clapbot", "skills")))
-	for _, dir := range react.StandardSkillDirs(cfg.Workspace()) {
-		baseSkillSources = append(baseSkillSources, react.SkillDir(dir))
-	}
-
 	specNames := make([]string, 0, len(specs))
 	for name := range specs {
 		specNames = append(specNames, name)
@@ -258,8 +245,12 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		}
 		saFallback := fmt.Sprintf("You are %s, a specialized sub-agent of Clapbot. %s", saSpec.Name, saSpec.Description)
 
-		subTools := SortTools(filterTools(buildToolsForSpec(cfg, saSpec, saMem, nil, nil, false), saSpec.Tools))
-		subSkillSources := filterSkillSources(baseSkillSources, saSpec.Skills)
+		saSkills := newSkillLoader(cfg, saWS, saSpec.Skills)
+		eng.skillLoaders[saSpec.Name] = saSkills
+
+		subTools := filterTools(buildToolsForSpec(cfg, saSpec, saMem, nil, nil, false), saSpec.Tools)
+		subTools = append(subTools, saSkills.Tools(workspaceFromRunContext)...)
+		subTools = SortTools(subTools)
 
 		useFork := saSpec.Fork && (strings.TrimSpace(saSpec.Profile) == "" || saProfile == mainProfile)
 		subRolePrompt := readPromptFileOrFallback(saSpec.Prompt, saFallback)
@@ -267,7 +258,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		specCopy := saSpec
 		wsCopy := saWS
 		memCopy := saMem
-		var subAgentRef *react.Agent
+		skillsCopy := saSkills
 		subHooks := react.Hooks{
 			OnRunStart: func(ctx context.Context, rc *react.RunContext) error {
 				if parentPinned, ok := ctx.Value(forkParentPinnedSystemKey{}).(string); ok && parentPinned != "" {
@@ -276,10 +267,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 					rc.Set(contextKeyPinnedSystem, parentPinned)
 					return nil
 				}
-				skillsCat := ""
-				if subAgentRef != nil {
-					skillsCat = subAgentRef.SystemPrompt()
-				}
+				skillsCat := skillsCopy.Catalog(wsCopy)
 				sections := memCopy.SnapshotSystemSections(specCopy.Prompt, specCopy.Soul, cfg.Layout.UserFile(), wsCopy, saFallback, skillsCat)
 				rc.Set(contextKeyPinnedSystem, memory.RenderSections(sections))
 				rtText, _ := memory.RenderRuntimeContext(specCopy.Name, wsCopy, "subagent", rc.RunID)
@@ -328,7 +316,6 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			react.WithProvider(router),
 			react.WithModel(saProfile),
 			react.WithTools(subTools...),
-			react.WithSkillSources(subSkillSources...),
 			react.WithPermission(saPolicy, react.AlwaysApprove()),
 			react.WithHooks(subHooks),
 			react.WithMaxTurns(saSpec.MaxTurns),
@@ -344,7 +331,6 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		if err != nil {
 			return nil, fmt.Errorf("create subagent %q: %w", saSpec.Name, err)
 		}
-		subAgentRef = subAgent
 		toolName := "subagent_" + saSpec.Name
 		var exposedTool react.Tool
 		if useFork {
@@ -365,14 +351,15 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 			MemoryScope: saSpec.Memory.Scope,
 			Dir:         saSpec.Dir,
 			ToolCount:   len(subAgent.Tools()),
-			SkillCount:  len(subAgent.Skills()),
+			SkillCount:  len(saSkills.List(saWS)),
 		}
 	}
 
 	mainTools := buildToolsForSpec(cfg, defaultSpec, eng.memory, eng.scheduler, bus, true)
 	mainTools = append(mainTools, subagentTools...)
-	mainTools = SortTools(filterTools(mainTools, defaultSpec.Tools))
-	mainSkillSources := filterSkillSources(baseSkillSources, defaultSpec.Skills)
+	mainTools = filterTools(mainTools, defaultSpec.Tools)
+	mainTools = append(mainTools, eng.skills.Tools(workspaceFromRunContext)...)
+	mainTools = SortTools(mainTools)
 	mainToolSpecs := make(map[string]react.ToolSpec, len(mainTools))
 	for _, t := range mainTools {
 		sp := t.Spec()
@@ -534,7 +521,6 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		react.WithPersistCompaction(),
 		react.WithPermission(mainPolicy, react.AlwaysApprove()),
 		react.WithTools(mainTools...),
-		react.WithSkillSources(mainSkillSources...),
 		react.WithHooks(hooks, UserCommandHooks(cfg.Hooks)),
 		react.WithMaxTurns(defaultSpec.MaxTurns),
 	}
@@ -561,7 +547,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		MemoryScope: defaultSpec.Memory.Scope,
 		Dir:         defaultSpec.Dir,
 		ToolCount:   len(ag.Tools()),
-		SkillCount:  len(ag.Skills()),
+		SkillCount:  len(eng.skills.List("")),
 	}
 	for _, name := range specNames {
 		if info, ok := infoByName[name]; ok {
@@ -735,30 +721,6 @@ func filterTools(tools []react.Tool, filter agents.Filter) []react.Tool {
 	return out
 }
 
-func filterSkillSources(sources []react.SkillSource, filter agents.Filter) []react.SkillSource {
-	if len(filter.Allow) == 0 && len(filter.Deny) == 0 {
-		return sources
-	}
-	out := make([]react.SkillSource, 0, len(sources))
-	for _, src := range sources {
-		s := src
-		out = append(out, react.SkillSourceFunc(func() ([]*react.Skill, error) {
-			skills, err := s.Skills()
-			if err != nil {
-				return nil, err
-			}
-			var kept []*react.Skill
-			for _, sk := range skills {
-				if filter.Permits(sk.Name) {
-					kept = append(kept, sk)
-				}
-			}
-			return kept, nil
-		}))
-	}
-	return out
-}
-
 func permissionPolicyFor(cfgPerm config.PermissionsConfig, specPerm *config.PermissionsConfig) react.PermissionPolicy {
 	p := cfgPerm
 	if specPerm != nil {
@@ -793,7 +755,27 @@ func (e *Engine) defaultProfile() string {
 func (e *Engine) Agents() []AgentInfo {
 	out := make([]AgentInfo, len(e.agentInfos))
 	copy(out, e.agentInfos)
+	for i := range out {
+		if loader, ok := e.skillLoaders[out[i].Name]; ok && loader != nil {
+			out[i].SkillCount = len(loader.List(""))
+		}
+	}
 	return out
+}
+
+// Skills returns the latest dynamically discovered skills for the default agent
+// and default workspace.
+func (e *Engine) Skills() []*react.Skill {
+	return e.SkillsForWorkspace("")
+}
+
+// SkillsForWorkspace returns the latest dynamically discovered skills for the
+// default agent within workspaceDir (falling back to the default workspace).
+func (e *Engine) SkillsForWorkspace(workspaceDir string) []*react.Skill {
+	if e.skills == nil {
+		return nil
+	}
+	return e.skills.List(workspaceDir)
 }
 
 // DefaultAgent returns the active default agent Spec.

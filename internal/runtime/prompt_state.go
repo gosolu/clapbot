@@ -18,32 +18,34 @@ const defaultTimeRefreshInterval = 10 * time.Minute
 // tail <system-reminder> delivery backed by SQLiteStore so KV prefixes stay byte-identical
 // across steps, turns, and process restarts.
 type PromptCoordinator struct {
-	store               *store.SQLiteStore
-	memory              *memory.Manager
-	promptFile          string
-	soulFile            string
-	userFile            string
-	agentName           string
-	fallbackPrompt      string
-	skillsCatalogFunc   func() string
-	timeRefreshInterval time.Duration
-	nowFunc             func() time.Time
+	store                *store.SQLiteStore
+	memory               *memory.Manager
+	promptFile           string
+	soulFile             string
+	userFile             string
+	agentName            string
+	fallbackPrompt       string
+	skillsCatalogFunc    func() string
+	skillsCatalogForFunc func(workspaceDir string) string
+	timeRefreshInterval  time.Duration
+	nowFunc              func() time.Time
 
 	mu sync.Mutex
 }
 
 // PromptCoordinatorConfig configures a PromptCoordinator.
 type PromptCoordinatorConfig struct {
-	Store               *store.SQLiteStore
-	Memory              *memory.Manager
-	PromptFile          string
-	SoulFile            string
-	UserFile            string
-	AgentName           string
-	FallbackPrompt      string
-	SkillsCatalogFunc   func() string
-	TimeRefreshInterval time.Duration
-	NowFunc             func() time.Time
+	Store                *store.SQLiteStore
+	Memory               *memory.Manager
+	PromptFile           string
+	SoulFile             string
+	UserFile             string
+	AgentName            string
+	FallbackPrompt       string
+	SkillsCatalogFunc    func() string
+	SkillsCatalogForFunc func(workspaceDir string) string
+	TimeRefreshInterval  time.Duration
+	NowFunc              func() time.Time
 }
 
 // NewPromptCoordinator constructs a PromptCoordinator with safe defaults.
@@ -57,16 +59,17 @@ func NewPromptCoordinator(cfg PromptCoordinatorConfig) *PromptCoordinator {
 		nowFn = time.Now
 	}
 	return &PromptCoordinator{
-		store:               cfg.Store,
-		memory:              cfg.Memory,
-		promptFile:          cfg.PromptFile,
-		soulFile:            cfg.SoulFile,
-		userFile:            cfg.UserFile,
-		agentName:           cfg.AgentName,
-		fallbackPrompt:      cfg.FallbackPrompt,
-		skillsCatalogFunc:   cfg.SkillsCatalogFunc,
-		timeRefreshInterval: interval,
-		nowFunc:             nowFn,
+		store:                cfg.Store,
+		memory:               cfg.Memory,
+		promptFile:           cfg.PromptFile,
+		soulFile:             cfg.SoulFile,
+		userFile:             cfg.UserFile,
+		agentName:            cfg.AgentName,
+		fallbackPrompt:       cfg.FallbackPrompt,
+		skillsCatalogFunc:    cfg.SkillsCatalogFunc,
+		skillsCatalogForFunc: cfg.SkillsCatalogForFunc,
+		timeRefreshInterval:  interval,
+		nowFunc:              nowFn,
 	}
 }
 
@@ -81,7 +84,10 @@ func (p *PromptCoordinator) SetClock(fn func() time.Time) {
 	p.nowFunc = fn
 }
 
-func (p *PromptCoordinator) skillsCatalog() string {
+func (p *PromptCoordinator) skillsCatalog(workspaceDir string) string {
+	if p.skillsCatalogForFunc != nil {
+		return p.skillsCatalogForFunc(workspaceDir)
+	}
 	if p.skillsCatalogFunc != nil {
 		return p.skillsCatalogFunc()
 	}
@@ -107,7 +113,7 @@ func (p *PromptCoordinator) PrepareTurnWithMode(ctx context.Context, sessionID, 
 
 	now := p.nowFunc()
 	sections := p.memory.SnapshotSystemSections(
-		p.promptFile, p.soulFile, p.userFile, workspaceDir, p.fallbackPrompt, p.skillsCatalog(),
+		p.promptFile, p.soulFile, p.userFile, workspaceDir, p.fallbackPrompt, p.skillsCatalog(workspaceDir),
 	)
 	runtimeText, runtimeDigest := memory.RenderRuntimeContextWithMode(p.agentName, workspaceDir, channel, sessionID, mode)
 
@@ -194,7 +200,7 @@ func (p *PromptCoordinator) PinnedSystem(ctx context.Context, sessionID, workspa
 		}
 	}
 	sections := p.memory.SnapshotSystemSections(
-		p.promptFile, p.soulFile, p.userFile, workspaceDir, p.fallbackPrompt, p.skillsCatalog(),
+		p.promptFile, p.soulFile, p.userFile, workspaceDir, p.fallbackPrompt, p.skillsCatalog(workspaceDir),
 	)
 	return memory.RenderSections(sections)
 }

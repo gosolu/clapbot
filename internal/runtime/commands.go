@@ -336,7 +336,19 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 		return CommandResult{Handled: true, Output: strings.TrimSpace(b.String())}, nil
 
 	case "/skills":
-		skills := e.agent.Skills()
+		ws := req.DefaultWorkspace
+		sid := req.SessionID
+		if sid == "" && req.Channel != "" && req.ChatID != "" && e.store != nil {
+			if bound, err := e.store.GetBoundSession(ctx, req.Channel, req.ChatID); err == nil {
+				sid = bound
+			}
+		}
+		if sid != "" && e.store != nil {
+			if sess, err := e.store.GetSession(ctx, sid); err == nil && sess != nil && sess.WorkspaceDir != "" {
+				ws = sess.WorkspaceDir
+			}
+		}
+		skills := e.SkillsForWorkspace(ws)
 		if len(skills) == 0 {
 			return CommandResult{Handled: true, Output: "No skills loaded."}, nil
 		}
@@ -416,7 +428,7 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 		return CommandResult{
 			Handled: true,
 			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages, mode: `%s`)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d%s",
-				agentName, agentDir, memScope, sess.ID, sess.MessageCount, mode, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.agent.Skills()), usageLine),
+				agentName, agentDir, memScope, sess.ID, sess.MessageCount, mode, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.SkillsForWorkspace(sess.WorkspaceDir)), usageLine),
 		}, nil
 
 	case "/policy":

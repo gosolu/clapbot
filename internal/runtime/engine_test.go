@@ -425,7 +425,7 @@ scope = "shared"
 	defer func() { _ = eng.Close() }()
 
 	// Verify skill filtering
-	skills := eng.Agent().Skills()
+	skills := eng.Skills()
 	if len(skills) != 1 || skills[0].Name != "memory-organization" {
 		t.Fatalf("expected only memory-organization skill, got %+v", skills)
 	}
