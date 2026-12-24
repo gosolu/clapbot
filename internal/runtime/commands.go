@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +73,7 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 - ` + "`/retry <id|name>`" + ` — Restart a blocked or failed ticket
 - ` + "`/dismiss <id>`" + ` — Dismiss an unavailable evaluation decision
 - ` + "`/tools`" + ` — List registered agent tools
+- ` + "`/codemode`" + ` — Inspect Code Mode status, executions, snippets, and session stash
 - ` + "`/skills`" + ` — List loaded progressive-disclosure skills
 - ` + "`/agents`" + ` — List configured agents and sub-agents
 - ` + "`/status`" + ` — Show agent, session, model, workspace, and runtime status
@@ -333,7 +335,13 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 		for _, sp := range specs {
 			fmt.Fprintf(&b, "- `%s`: %s\n", sp.Name, sp.Description)
 		}
+		if e.codemodeRT != nil {
+			fmt.Fprintf(&b, "\n*Code Mode active (`%s`): %d total tools in catalog. Use `/codemode` for executions, snippets, and stash.*", e.codemodeRT.Config().EffectiveMode(), e.codemodeRT.Catalog().Count())
+		}
 		return CommandResult{Handled: true, Output: strings.TrimSpace(b.String())}, nil
+
+	case "/codemode":
+		return e.handleCodeModeCommand(ctx, req, args)
 
 	case "/skills":
 		ws := req.DefaultWorkspace
@@ -425,10 +433,15 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 		if mode == "" {
 			mode = store.SessionModeNormal
 		}
+		cmLine := ""
+		if e.codemodeRT != nil {
+			snips, _ := e.codemodeRT.ListSnippets(ctx)
+			cmLine = fmt.Sprintf("\n- Code Mode: `%s` (%d catalog tools, %d snippets)", e.codemodeRT.Config().EffectiveMode(), e.codemodeRT.Catalog().Count(), len(snips))
+		}
 		return CommandResult{
 			Handled: true,
-			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages, mode: `%s`)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d%s",
-				agentName, agentDir, memScope, sess.ID, sess.MessageCount, mode, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.SkillsForWorkspace(sess.WorkspaceDir)), usageLine),
+			Output: fmt.Sprintf("**Clapbot Status**\n- Agent: `%s` (`%s`, memory: `%s`)\n- Session: `%s` (%d messages, mode: `%s`)\n- Profile: `%s` (%s / `%s`)\n- Workspace: `%s`\n- Home: `%s`\n- Tools: %d | Skills: %d%s%s",
+				agentName, agentDir, memScope, sess.ID, sess.MessageCount, mode, sess.Profile, pcfg.Provider, pcfg.Model, sess.WorkspaceDir, e.cfg.Home(), len(e.agent.Tools()), len(e.SkillsForWorkspace(sess.WorkspaceDir)), cmLine, usageLine),
 		}, nil
 
 	case "/policy":
@@ -764,5 +777,156 @@ func (e *Engine) HandleCommand(ctx context.Context, req TurnRequest) (CommandRes
 
 	default:
 		return CommandResult{}, nil
+	}
+}
+
+func (e *Engine) handleCodeModeCommand(ctx context.Context, req TurnRequest, args string) (CommandResult, error) {
+	if e.codemodeRT == nil {
+		return CommandResult{
+			Handled: true,
+			Output:  "Code Mode is not enabled. Set `[codemode] enabled = true` in `~/.clapbot/config.toml` to enable it.",
+		}, nil
+	}
+
+	fields := strings.Fields(args)
+	sub := "status"
+	if len(fields) > 0 {
+		sub = strings.ToLower(fields[0])
+	}
+
+	switch sub {
+	case "status":
+		cmCfg := e.codemodeRT.Config()
+		cat := e.codemodeRT.Catalog()
+		snips, _ := e.codemodeRT.ListSnippets(ctx)
+		keys, _ := e.codemodeRT.ListStashKeys(ctx, req.SessionID)
+		return CommandResult{
+			Handled: true,
+			Output: fmt.Sprintf("**Code Mode Status**\n- Mode: `%s`\n- Catalog tools: %d across %d namespaces\n- Saved snippets: %d\n- Session stash keys: %d\n- Limits: timeout=%ds, max_calls=%d, max_concurrency=%d, llm=%v",
+				cmCfg.EffectiveMode(), cat.Count(), len(cat.Namespaces()), len(snips), len(keys),
+				cmCfg.EffectiveTimeoutSeconds(), cmCfg.EffectiveMaxToolCalls(), cmCfg.EffectiveMaxConcurrency(), cmCfg.LLMEnabled()),
+		}, nil
+
+	case "executions", "execs", "history":
+		limit := 10
+		if len(fields) > 1 {
+			if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		execs, err := e.codemodeRT.ListExecutions(ctx, "", limit)
+		if err != nil {
+			return CommandResult{Handled: true}, err
+		}
+		if len(execs) == 0 {
+			return CommandResult{Handled: true, Output: "No Code Mode executions recorded yet."}, nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "**Code Mode Executions (%d)**\n", len(execs))
+		for _, ex := range execs {
+			fmt.Fprintf(&b, "- `%s` [%s] session=`%s` calls=%d dur=%dms\n", ex.ID, ex.Status, ex.SessionID, ex.CallCount, ex.DurationMs)
+		}
+		return CommandResult{Handled: true, Output: strings.TrimSpace(b.String())}, nil
+
+	case "execution", "exec", "show":
+		if len(fields) < 2 {
+			return CommandResult{Handled: true, Output: "Usage: `/codemode execution <id>`"}, nil
+		}
+		ex, err := e.codemodeRT.GetExecution(ctx, fields[1])
+		if err != nil {
+			return CommandResult{Handled: true}, err
+		}
+		if ex == nil {
+			return CommandResult{Handled: true, Output: fmt.Sprintf("Execution `%s` not found.", fields[1])}, nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "**Execution `%s`** [%s]\n- Session: `%s` | Calls: %d | Duration: %dms\n", ex.ID, ex.Status, ex.SessionID, ex.CallCount, ex.DurationMs)
+		if ex.ErrorText != "" {
+			fmt.Fprintf(&b, "- Error: %s\n", ex.ErrorText)
+		}
+		fmt.Fprintf(&b, "\n```js\n%s\n```", ex.Code)
+		if len(ex.Calls) > 0 {
+			b.WriteString("\n\n**Calls:**\n")
+			for _, c := range ex.Calls {
+				fmt.Fprintf(&b, "- #%d [%s] `%s` -> %s (%dms)\n", c.Seq, c.Kind, c.Target, c.Status, c.DurationMs)
+			}
+		}
+		return CommandResult{Handled: true, Output: strings.TrimSpace(b.String())}, nil
+
+	case "snippets":
+		snips, err := e.codemodeRT.ListSnippets(ctx)
+		if err != nil {
+			return CommandResult{Handled: true}, err
+		}
+		if len(snips) == 0 {
+			return CommandResult{Handled: true, Output: "No saved Code Mode snippets. Use `/codemode save <name> <execution_id> [description]`."}, nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "**Saved Snippets (%d)**\n", len(snips))
+		for _, s := range snips {
+			desc := s.Description
+			if desc == "" {
+				desc = "(no description)"
+			}
+			fmt.Fprintf(&b, "- `%s`: %s (from `%s`)\n", s.Name, desc, s.SourceExecutionID)
+		}
+		return CommandResult{Handled: true, Output: strings.TrimSpace(b.String())}, nil
+
+	case "save":
+		if len(fields) < 3 {
+			return CommandResult{Handled: true, Output: "Usage: `/codemode save <name> <execution_id> [description...]`"}, nil
+		}
+		name := fields[1]
+		execID := fields[2]
+		desc := ""
+		if len(fields) > 3 {
+			desc = strings.Join(fields[3:], " ")
+		}
+		snip, err := e.codemodeRT.SaveSnippet(ctx, name, execID, desc)
+		if err != nil {
+			return CommandResult{Handled: true, Output: fmt.Sprintf("Failed to save snippet: %v", err)}, nil
+		}
+		return CommandResult{
+			Handled: true,
+			Output:  fmt.Sprintf("Saved snippet `%s` from execution `%s`.", snip.Name, snip.SourceExecutionID),
+		}, nil
+
+	case "delete", "rm":
+		if len(fields) < 2 {
+			return CommandResult{Handled: true, Output: "Usage: `/codemode delete <name>`"}, nil
+		}
+		ok, err := e.codemodeRT.DeleteSnippet(ctx, fields[1])
+		if err != nil {
+			return CommandResult{Handled: true}, err
+		}
+		if !ok {
+			return CommandResult{Handled: true, Output: fmt.Sprintf("Snippet `%s` not found.", fields[1])}, nil
+		}
+		return CommandResult{Handled: true, Output: fmt.Sprintf("Deleted snippet `%s`.", fields[1])}, nil
+
+	case "stash":
+		if len(fields) > 1 && strings.EqualFold(fields[1], "clear") {
+			if err := e.codemodeRT.ClearStash(ctx, req.SessionID); err != nil {
+				return CommandResult{Handled: true}, err
+			}
+			return CommandResult{Handled: true, Output: fmt.Sprintf("Cleared Code Mode stash for session `%s`.", req.SessionID)}, nil
+		}
+		keys, err := e.codemodeRT.ListStashKeys(ctx, req.SessionID)
+		if err != nil {
+			return CommandResult{Handled: true}, err
+		}
+		if len(keys) == 0 {
+			return CommandResult{Handled: true, Output: fmt.Sprintf("No stash keys for session `%s`.", req.SessionID)}, nil
+		}
+		return CommandResult{
+			Handled: true,
+			Output:  fmt.Sprintf("**Stash Keys for `%s` (%d)**\n- `%s`", req.SessionID, len(keys), strings.Join(keys, "`, `")),
+		}, nil
+
+	default:
+		return CommandResult{
+			Handled: true,
+			Output:  "Unknown `/codemode` subcommand. Use `status`, `executions [limit]`, `execution <id>`, `snippets`, `save <name> <exec_id> [desc]`, `delete <name>`, or `stash [clear]`.",
+		}, nil
 	}
 }

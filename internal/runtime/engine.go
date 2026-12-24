@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gosolu/clapbot/internal/agents"
+	"github.com/gosolu/clapbot/internal/codemode"
 	"github.com/gosolu/clapbot/internal/config"
 	"github.com/gosolu/clapbot/internal/mcp"
 	"github.com/gosolu/clapbot/internal/memory"
@@ -88,6 +89,8 @@ type Engine struct {
 	skillLoaders map[string]*skillLoader
 	compactor    *CacheAwareContextManager
 	promptCoord  *PromptCoordinator
+	codemodeRT   *codemode.Runtime
+	mcpClients   []*mcp.Client
 
 	saEngine *superagent.Engine
 	saPolicy *superagent.DynamicPolicyProvider
@@ -227,6 +230,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 	sort.Strings(specNames)
 
 	resilienceOpts := ResilienceOptions(cfg)
+	userHooks := UserCommandHooks(cfg.Hooks)
 	var subagentTools []react.Tool
 	readOnlySubagents := make(map[string]bool)
 	infoByName := make(map[string]AgentInfo, len(specs))
@@ -251,6 +255,29 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		subTools := filterTools(buildToolsForSpec(cfg, saSpec, saMem, nil, nil, false), saSpec.Tools)
 		subTools = append(subTools, saSkills.Tools(workspaceFromRunContext)...)
 		subTools = SortTools(subTools)
+
+		subIsReadOnly := allToolsReadOnly(subTools)
+		if saSpec.CodeMode != nil {
+			saCM := effectiveCodeModeConfig(cfg.CodeMode, saSpec.CodeMode)
+			if saCM.Enabled {
+				var saCatalogItems []codemode.ToolOption
+				pinnedMap := map[string]bool{}
+				var exposed []react.Tool
+				for _, t := range subTools {
+					tName := t.Spec().Name
+					isPinned := isToolPinned(tName, false, saCM)
+					if isPinned {
+						pinnedMap[tName] = true
+						exposed = append(exposed, t)
+					}
+					saCatalogItems = append(saCatalogItems, codemode.ToolOption{Tool: t, Pinned: isPinned})
+				}
+				saCat := codemode.NewCatalogFromOptions(saCatalogItems)
+				saRT := buildCodeModeRuntime(saSpec.Name, saCM, saCat, st, router, saProfile, saPolicy, react.Hooks{}, nil)
+				exposed = append(exposed, saRT.Tool())
+				subTools = SortTools(exposed)
+			}
+		}
 
 		useFork := saSpec.Fork && (strings.TrimSpace(saSpec.Profile) == "" || saProfile == mainProfile)
 		subRolePrompt := readPromptFileOrFallback(saSpec.Prompt, saFallback)
@@ -338,7 +365,7 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		} else {
 			exposedTool = subAgent.AsTool(toolName, saSpec.Description)
 		}
-		if allToolsReadOnly(subTools) {
+		if subIsReadOnly {
 			readOnlySubagents[toolName] = true
 		}
 		subagentTools = append(subagentTools, exposedTool)
@@ -366,6 +393,54 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		mainToolSpecs[sp.Name] = sp
 	}
 	mainPolicy := wrapPlanModePermissionPolicy(permissionPolicyFor(cfg.Permissions, defaultSpec.Permissions), readOnlySubagents)
+
+	mainCM := effectiveCodeModeConfig(cfg.CodeMode, defaultSpec.CodeMode)
+	if mainCM.Enabled {
+		var mcpTools []mcp.ConnectedTool
+		if len(cfg.MCPServers) > 0 {
+			connected, clients, err := mcp.ConnectTools(context.Background(), cfg.MCPServers)
+			if err != nil {
+				return nil, fmt.Errorf("connect MCP tools for codemode: %w", err)
+			}
+			eng.mcpClients = clients
+			mcpTools = connected
+		}
+
+		catalogItems := make([]codemode.ToolOption, 0, len(mainTools)+len(mcpTools))
+		var exposed []react.Tool
+		for _, t := range mainTools {
+			tName := t.Spec().Name
+			isPinned := isToolPinned(tName, false, mainCM)
+			if isPinned {
+				exposed = append(exposed, t)
+			}
+			catalogItems = append(catalogItems, codemode.ToolOption{
+				Tool:   t,
+				Pinned: isPinned,
+			})
+		}
+		for _, ct := range mcpTools {
+			tName := ct.Tool.Spec().Name
+			if !defaultSpec.Tools.Permits(tName) {
+				continue
+			}
+			sp := ct.Tool.Spec()
+			mainToolSpecs[sp.Name] = sp
+			isPinned := isToolPinned(tName, true, mainCM)
+			if isPinned {
+				exposed = append(exposed, ct.Tool)
+			}
+			catalogItems = append(catalogItems, codemode.ToolOption{
+				Tool:         ct.Tool,
+				OutputSchema: ct.OutputSchema,
+				Pinned:       isPinned,
+			})
+		}
+		cat := codemode.NewCatalogFromOptions(catalogItems)
+		eng.codemodeRT = buildCodeModeRuntime(defaultSpec.Name, mainCM, cat, st, router, mainProfile, mainPolicy, userHooks, readOnlySubagents)
+		exposed = append(exposed, eng.codemodeRT.Tool())
+		mainTools = SortTools(exposed)
+	}
 
 	hooks := react.Hooks{
 		OnRunStart: func(ctx context.Context, rc *react.RunContext) error {
@@ -521,14 +596,14 @@ func NewEngine(cfg *config.Config, specs map[string]*agents.Spec, st *store.SQLi
 		react.WithPersistCompaction(),
 		react.WithPermission(mainPolicy, react.AlwaysApprove()),
 		react.WithTools(mainTools...),
-		react.WithHooks(hooks, UserCommandHooks(cfg.Hooks)),
+		react.WithHooks(hooks, userHooks),
 		react.WithMaxTurns(defaultSpec.MaxTurns),
 	}
 	if spillMW != nil {
 		agentOpts = append(agentOpts, react.WithToolMiddleware(spillMW))
 	}
 	agentOpts = append(agentOpts, resilienceOpts...)
-	if len(cfg.MCPServers) > 0 {
+	if !mainCM.Enabled && len(cfg.MCPServers) > 0 {
 		agentOpts = append(agentOpts, react.WithPlugins(mcp.NewPlugin(cfg.MCPServers)))
 	}
 
@@ -817,6 +892,9 @@ func (e *Engine) Bus() *Bus { return e.bus }
 // Agent returns the underlying gosolu/react Agent.
 func (e *Engine) Agent() *react.Agent { return e.agent }
 
+// CodeMode returns the active Code Mode runtime (nil if Code Mode is disabled).
+func (e *Engine) CodeMode() *codemode.Runtime { return e.codemodeRT }
+
 // Start starts the background scheduler and all registered channel adapters.
 func (e *Engine) Start(ctx context.Context) error {
 	if err := e.scheduler.Start(ctx); err != nil {
@@ -849,6 +927,10 @@ func (e *Engine) Close() error {
 	if e.agent != nil {
 		_ = e.agent.Close()
 	}
+	for _, c := range e.mcpClients {
+		_ = c.Close()
+	}
+	e.mcpClients = nil
 	return nil
 }
 

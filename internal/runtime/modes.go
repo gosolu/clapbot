@@ -38,7 +38,7 @@ func isPlanModeActive(ctx context.Context, rc *react.RunContext) bool {
 
 func isToolAllowedInPlanMode(toolName string, spec react.ToolSpec, specKnown bool, readOnlySubagents map[string]bool) bool {
 	switch toolName {
-	case "activate_skill", "read_skill_file":
+	case "activate_skill", "read_skill_file", "code_execute":
 		return true
 	}
 	if readOnlySubagents[toolName] {

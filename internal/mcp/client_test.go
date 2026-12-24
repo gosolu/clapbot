@@ -54,11 +54,44 @@ func TestHelperProcess(t *testing.T) {
 					{Name: "middle", Description: "m tool"},
 				}
 			}
+			if os.Getenv("MCP_STRUCTURED") == "1" {
+				tools = []ToolDef{
+					{
+						Name:         "info",
+						Description:  "returns structured JSON",
+						InputSchema:  json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`),
+						OutputSchema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+					},
+				}
+			}
 			resp := map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
 				"result": map[string]any{
 					"tools": tools,
+				},
+			}
+			b, _ := json.Marshal(resp)
+			fmt.Println(string(b))
+		case "tools/call":
+			var params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			}
+			if b, err := json.Marshal(req.Params); err == nil {
+				_ = json.Unmarshal(b, &params)
+			}
+			resp := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"content": []map[string]any{},
+					"structuredContent": map[string]any{
+						"tool": params.Name,
+						"args": params.Arguments,
+						"ok":   true,
+					},
+					"isError": false,
 				},
 			}
 			b, _ := json.Marshal(resp)
@@ -150,5 +183,56 @@ func TestPlugin_DeterministicToolRegistrationOrder(t *testing.T) {
 		if !slices.Equal(reg.names, want) {
 			t.Fatalf("iter %d registered tools in non-deterministic order:\n got: %v\nwant: %v", iter, reg.names, want)
 		}
+	}
+}
+
+func TestConnectTools_StructuredContent(t *testing.T) {
+	srvCfg := config.MCPServerConfig{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=TestHelperProcess", "--"},
+		Env: map[string]string{
+			"GO_WANT_HELPER_PROCESS": "1",
+			"MCP_STRUCTURED":         "1",
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	connected, clients, err := ConnectTools(ctx, map[string]config.MCPServerConfig{"demo": srvCfg})
+	if err != nil {
+		t.Fatalf("ConnectTools failed: %v", err)
+	}
+	defer func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+	}()
+	if len(connected) != 1 {
+		t.Fatalf("expected 1 tool, got %d", len(connected))
+	}
+	ct := connected[0]
+	if ct.Server != "demo" || ct.OriginalName != "info" {
+		t.Fatalf("unexpected metadata: %+v", ct)
+	}
+	if len(ct.OutputSchema) == 0 {
+		t.Fatalf("expected OutputSchema to be populated")
+	}
+
+	res, err := ct.Tool.Call(ctx, json.RawMessage(`{"id":"42"}`))
+	if err != nil {
+		t.Fatalf("tool call failed: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected tool error: %s", res.Text())
+	}
+	val, ok := res.Meta["codemode_value"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected Meta[codemode_value] map, got %#v", res.Meta["codemode_value"])
+	}
+	if val["ok"] != true || val["tool"] != "info" {
+		t.Fatalf("unexpected structured content: %#v", val)
+	}
+	if res.Text() == "" {
+		t.Fatalf("expected fallback JSON text when content blocks are empty")
 	}
 }

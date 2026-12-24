@@ -79,6 +79,7 @@ type Spec struct {
 	Tools       Filter                    `toml:"tools,omitempty"`
 	Skills      Filter                    `toml:"skills,omitempty"`
 	Permissions *config.PermissionsConfig `toml:"permissions,omitempty"`
+	CodeMode    *config.CodeModeConfig    `toml:"codemode,omitempty"`
 	Memory      MemorySpec                `toml:"memory,omitempty"`
 
 	Dir    string `toml:"-"` // agents/<name>
@@ -176,6 +177,10 @@ func Validate(specs map[string]*Spec, cfg *config.Config) error {
 	}
 	sort.Strings(names)
 
+	if err := validateCodeModeConfig("global", cfg.CodeMode); err != nil {
+		return err
+	}
+
 	for _, name := range names {
 		spec := specs[name]
 		if err := react.ValidateSkillName(spec.Name); err != nil {
@@ -209,6 +214,25 @@ func Validate(specs map[string]*Spec, cfg *config.Config) error {
 			if mode != "" && mode != "allow_all" && mode != "rules" {
 				return fmt.Errorf("agent %q: invalid permissions.mode %q (must be allow_all or rules)", name, spec.Permissions.Mode)
 			}
+		}
+
+		if spec.CodeMode != nil {
+			if err := validateCodeModeConfig(fmt.Sprintf("agent %q", name), *spec.CodeMode); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateCodeModeConfig(scope string, cm config.CodeModeConfig) error {
+	mode := strings.ToLower(strings.TrimSpace(cm.Mode))
+	if mode != "" && mode != "hybrid" && mode != "only" {
+		return fmt.Errorf("%s codemode.mode %q must be \"hybrid\" or \"only\"", scope, cm.Mode)
+	}
+	for _, pat := range cm.Pinned {
+		if _, err := path.Match(pat, ""); err != nil {
+			return fmt.Errorf("%s codemode.pinned invalid pattern %q: %w", scope, pat, err)
 		}
 	}
 	return nil

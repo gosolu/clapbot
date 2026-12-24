@@ -29,7 +29,82 @@ type Config struct {
 	PromptCache    PromptCacheConfig          `toml:"prompt_cache,omitempty"`
 	Resilience     ResilienceConfig           `toml:"resilience,omitempty"`
 	Hooks          HooksConfig                `toml:"hooks,omitempty"`
+	CodeMode       CodeModeConfig             `toml:"codemode,omitempty"`
 	MCPServers     map[string]MCPServerConfig `toml:"mcp_servers"`
+}
+
+// CodeModeConfig configures Clapbot's in-process JavaScript Code Mode runtime.
+// When enabled, the agent can discover tools via BM25 search and compose them in
+// sandboxed JavaScript through the code_execute tool.
+type CodeModeConfig struct {
+	Enabled        bool     `toml:"enabled,omitempty"`
+	Mode           string   `toml:"mode,omitempty"`             // "hybrid" (default) | "only"
+	Pinned         []string `toml:"pinned,omitempty"`           // tool names/globs to keep directly exposed
+	TimeoutSeconds int      `toml:"timeout_seconds,omitempty"`  // default: 60, max: 300
+	MaxToolCalls   int      `toml:"max_tool_calls,omitempty"`   // default: 50
+	MaxConcurrency int      `toml:"max_concurrency,omitempty"`  // default: 4
+	MaxResultBytes int      `toml:"max_result_bytes,omitempty"` // default: 262144
+	EnableLLM      *bool    `toml:"enable_llm,omitempty"`       // default: true
+	MaxExecutions  int      `toml:"max_executions,omitempty"`   // default: 50
+}
+
+// EffectiveMode returns the normalized Code Mode operating mode ("hybrid" or "only").
+func (c CodeModeConfig) EffectiveMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.Mode), "only") {
+		return "only"
+	}
+	return "hybrid"
+}
+
+// EffectiveTimeoutSeconds returns the per-execution timeout in seconds (default 60, max 300).
+func (c CodeModeConfig) EffectiveTimeoutSeconds() int {
+	if c.TimeoutSeconds <= 0 {
+		return 60
+	}
+	if c.TimeoutSeconds > 300 {
+		return 300
+	}
+	return c.TimeoutSeconds
+}
+
+// EffectiveMaxToolCalls returns the max nested tool calls per execution (default 50).
+func (c CodeModeConfig) EffectiveMaxToolCalls() int {
+	if c.MaxToolCalls <= 0 {
+		return 50
+	}
+	return c.MaxToolCalls
+}
+
+// EffectiveMaxConcurrency returns the max concurrent nested tool calls (default 4).
+func (c CodeModeConfig) EffectiveMaxConcurrency() int {
+	if c.MaxConcurrency <= 0 {
+		return 4
+	}
+	return c.MaxConcurrency
+}
+
+// EffectiveMaxResultBytes returns the max serialized result size in bytes (default 262144).
+func (c CodeModeConfig) EffectiveMaxResultBytes() int {
+	if c.MaxResultBytes <= 0 {
+		return 262144
+	}
+	return c.MaxResultBytes
+}
+
+// EffectiveMaxExecutions returns how many terminal execution audit rows to retain (default 50).
+func (c CodeModeConfig) EffectiveMaxExecutions() int {
+	if c.MaxExecutions <= 0 {
+		return 50
+	}
+	return c.MaxExecutions
+}
+
+// LLMEnabled reports whether the one-shot llm() helper is exposed inside scripts (default true).
+func (c CodeModeConfig) LLMEnabled() bool {
+	if c.EnableLLM == nil {
+		return true
+	}
+	return *c.EnableLLM
 }
 
 // ResilienceConfig configures gosolu/react v0.2.3 runtime resilience primitives

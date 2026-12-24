@@ -65,7 +65,7 @@ make verify         # Run fmt-check, vet, and tests
 
 ```text
 ~/.clapbot/
-├── config.toml                     # global: default_agent, default_profile, [paths], [profiles], [permissions], [logging], [channels], [web], [mcp_servers], [superagent]
+├── config.toml                     # global: default_agent, default_profile, [paths], [profiles], [permissions], [logging], [channels], [web], [codemode], [mcp_servers], [superagent]
 ├── agents/
 │   └── <name>/
 │       ├── agent.toml              # profile, subagent flag, max_turns, [tools]/[skills] allow/deny, [permissions], [memory] scope
@@ -92,6 +92,12 @@ make verify         # Run fmt-check, vet, and tests
 clapbot/
 ├── cmd/clapbot/main.go               # CLI entrypoint & subcommands (chat, run, serve, onboard, status, service)
 ├── internal/
+│   ├── codemode/
+│   │   ├── catalog.go                # Deterministic tool catalog, field-weighted BM25 search, TypeScript signature generator
+│   │   ├── sandbox.go                # Pure-Go dop251/goja sandbox (async/await, Promise.all, stash, step/run, llm helper)
+│   │   ├── runtime.go                # Execution audit log, snippet promotion, session stash coordinator
+│   │   ├── tool.go                   # code_execute react.Tool with KV-cache-stable namespace summary
+│   │   └── store.go                  # Store interface & in-memory fallback
 │   ├── config/
 │   │   ├── config.go                 # ~/.clapbot/config.toml schema, loader, saver & ${ENV} expansion
 │   │   ├── layout.go                 # Layout path resolver and legacy v1 layout detector

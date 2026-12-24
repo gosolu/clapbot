@@ -21,9 +21,18 @@ import (
 
 // ToolDef represents an MCP tool returned by tools/list.
 type ToolDef struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	InputSchema  json.RawMessage `json:"inputSchema"`
+	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+}
+
+// CallResult represents the decoded outcome of an MCP tools/call invocation.
+type CallResult struct {
+	Text          string
+	Structured    any
+	HasStructured bool
+	IsError       bool
 }
 
 type rpcRequest struct {
@@ -182,6 +191,16 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDef, error) {
 
 // CallTool invokes an MCP tool by name with JSON arguments.
 func (c *Client) CallTool(ctx context.Context, toolName string, args json.RawMessage) (string, bool, error) {
+	res, err := c.CallToolDetailed(ctx, toolName, args)
+	if err != nil {
+		return "", true, err
+	}
+	return res.Text, res.IsError, nil
+}
+
+// CallToolDetailed invokes an MCP tool by name and decodes both text content
+// blocks and structuredContent (if returned by the server).
+func (c *Client) CallToolDetailed(ctx context.Context, toolName string, args json.RawMessage) (CallResult, error) {
 	var argMap any = map[string]any{}
 	if len(args) > 0 {
 		_ = json.Unmarshal(args, &argMap)
@@ -191,17 +210,18 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args json.RawMes
 		"arguments": argMap,
 	})
 	if err != nil {
-		return "", true, err
+		return CallResult{IsError: true}, err
 	}
 	var res struct {
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
-		IsError bool `json:"isError"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		IsError           bool            `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return string(raw), false, nil
+		return CallResult{Text: string(raw)}, nil
 	}
 	var parts []string
 	for _, p := range res.Content {
@@ -209,7 +229,22 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args json.RawMes
 			parts = append(parts, p.Text)
 		}
 	}
-	return strings.Join(parts, "\n"), res.IsError, nil
+	out := CallResult{
+		Text:    strings.Join(parts, "\n"),
+		IsError: res.IsError,
+	}
+	trimmedStruct := bytes.TrimSpace(res.StructuredContent)
+	if len(trimmedStruct) > 0 && !bytes.Equal(trimmedStruct, []byte("null")) {
+		var parsed any
+		if err := json.Unmarshal(trimmedStruct, &parsed); err == nil {
+			out.Structured = parsed
+			out.HasStructured = true
+			if out.Text == "" {
+				out.Text = string(trimmedStruct)
+			}
+		}
+	}
+	return out, nil
 }
 
 func (c *Client) notify(ctx context.Context, method string, params any) error {

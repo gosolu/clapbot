@@ -284,6 +284,51 @@ func (s *SQLiteStore) migrate() error {
 			last_error TEXT NOT NULL DEFAULT '',
 			created_at DATETIME NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS cm_executions (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL DEFAULT '',
+			agent_name TEXT NOT NULL DEFAULT '',
+			code TEXT NOT NULL,
+			status TEXT NOT NULL,
+			result_json TEXT NOT NULL DEFAULT '',
+			logs_json TEXT NOT NULL DEFAULT '[]',
+			error_text TEXT NOT NULL DEFAULT '',
+			call_count INTEGER NOT NULL DEFAULT 0,
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL,
+			finished_at DATETIME
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_cm_executions_created_at ON cm_executions(created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_cm_executions_session_created ON cm_executions(session_id, created_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS cm_calls (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			execution_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			kind TEXT NOT NULL,
+			target TEXT NOT NULL,
+			args_json TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			result_preview TEXT NOT NULL DEFAULT '',
+			error_text TEXT NOT NULL DEFAULT '',
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			created_at DATETIME NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_cm_calls_exec_seq ON cm_calls(execution_id, seq);`,
+		`CREATE TABLE IF NOT EXISTS cm_snippets (
+			name TEXT PRIMARY KEY,
+			description TEXT NOT NULL DEFAULT '',
+			code TEXT NOT NULL,
+			source_execution_id TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS cm_stash (
+			session_id TEXT NOT NULL,
+			key TEXT NOT NULL,
+			value_json TEXT NOT NULL,
+			updated_at DATETIME NOT NULL,
+			PRIMARY KEY (session_id, key)
+		);`,
 	}
 
 	for _, q := range stmts {
@@ -479,6 +524,9 @@ func (s *SQLiteStore) Delete(ctx context.Context, sessionID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM session_usage WHERE session_id = ?`, sessionID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cm_stash WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID); err != nil {
 		return err
 	}
@@ -499,6 +547,9 @@ func (s *SQLiteStore) ClearMessages(ctx context.Context, sessionID string) error
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM session_prompt_state WHERE session_id = ?`, sessionID); err != nil {
 		return fmt.Errorf("store: clear session_prompt_state: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cm_stash WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("store: clear cm_stash: %w", err)
 	}
 	return tx.Commit()
 }

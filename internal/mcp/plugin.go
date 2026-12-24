@@ -30,18 +30,28 @@ func (p *Plugin) Name() string {
 	return "mcp"
 }
 
-// Init implements react.Plugin.
-// Servers and their tools are registered in deterministic UTF-8 order so the
-// model-visible tool schema prefix stays byte-identical across restarts.
-func (p *Plugin) Init(ctx context.Context, r react.Registrar) error {
-	serverNames := make([]string, 0, len(p.servers))
-	for srvName := range p.servers {
+// ConnectedTool wraps a react.Tool discovered from an MCP server along with metadata.
+type ConnectedTool struct {
+	Server       string
+	OriginalName string
+	OutputSchema json.RawMessage
+	Tool         react.Tool
+}
+
+// ConnectTools connects all configured MCP servers and returns their tools and clients
+// in deterministic UTF-8 order so model-visible tool catalogs stay byte-identical.
+func ConnectTools(ctx context.Context, servers map[string]config.MCPServerConfig) ([]ConnectedTool, []*Client, error) {
+	serverNames := make([]string, 0, len(servers))
+	for srvName := range servers {
 		serverNames = append(serverNames, srvName)
 	}
 	slices.Sort(serverNames)
 
+	var clients []*Client
+	var connected []ConnectedTool
+
 	for _, srvName := range serverNames {
-		srvCfg := p.servers[srvName]
+		srvCfg := servers[srvName]
 		if strings.TrimSpace(srvCfg.Command) == "" && strings.TrimSpace(srvCfg.URL) == "" {
 			continue
 		}
@@ -50,7 +60,7 @@ func (p *Plugin) Init(ctx context.Context, r react.Registrar) error {
 			slog.WarnContext(ctx, "failed to connect MCP server", "server", srvName, "error", err)
 			continue
 		}
-		p.clients = append(p.clients, client)
+		clients = append(clients, client)
 
 		tools, err := client.ListTools(ctx)
 		if err != nil {
@@ -74,20 +84,48 @@ func (p *Plugin) Init(ctx context.Context, r react.Registrar) error {
 				InputSchema: schema,
 			}
 			tool := react.NewRawTool(spec, func(callCtx context.Context, args json.RawMessage) (react.ToolResult, error) {
-				out, isErr, err := c.CallTool(callCtx, origName, args)
+				res, err := c.CallToolDetailed(callCtx, origName, args)
 				if err != nil {
 					slog.ErrorContext(callCtx, "MCP tool execution error", "tool", qualifiedName, "error", err)
 					return react.ErrorResult(err.Error()), nil
 				}
-				if isErr {
-					slog.ErrorContext(callCtx, "MCP tool reported error", "tool", qualifiedName, "error", out)
-					return react.ErrorResult(out), nil
+				if res.IsError {
+					slog.ErrorContext(callCtx, "MCP tool reported error", "tool", qualifiedName, "error", res.Text)
+					outRes := react.ErrorResult(res.Text)
+					if res.HasStructured {
+						outRes.Meta = map[string]any{"codemode_value": res.Structured}
+					}
+					return outRes, nil
 				}
-				return react.TextResult(out), nil
+				outRes := react.TextResult(res.Text)
+				if res.HasStructured {
+					outRes.Meta = map[string]any{"codemode_value": res.Structured}
+				}
+				return outRes, nil
 			})
-			if err := r.AddTool(tool); err != nil {
-				slog.WarnContext(ctx, "failed to register MCP tool", "tool", qualifiedName, "error", err)
-			}
+			connected = append(connected, ConnectedTool{
+				Server:       srvName,
+				OriginalName: origName,
+				OutputSchema: td.OutputSchema,
+				Tool:         tool,
+			})
+		}
+	}
+	return connected, clients, nil
+}
+
+// Init implements react.Plugin.
+// Servers and their tools are registered in deterministic UTF-8 order so the
+// model-visible tool schema prefix stays byte-identical across restarts.
+func (p *Plugin) Init(ctx context.Context, r react.Registrar) error {
+	connected, clients, err := ConnectTools(ctx, p.servers)
+	if err != nil {
+		return err
+	}
+	p.clients = append(p.clients, clients...)
+	for _, ct := range connected {
+		if err := r.AddTool(ct.Tool); err != nil {
+			slog.WarnContext(ctx, "failed to register MCP tool", "tool", ct.Tool.Spec().Name, "error", err)
 		}
 	}
 	return nil

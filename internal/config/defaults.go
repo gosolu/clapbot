@@ -177,6 +177,17 @@ fetch_api_key = ""
 # twitter_base_url = "https://api.fxtwitter.com" # Optional self-hosted FxTwitter API v2 URL
 # bluesky_base_url = "https://api.fxbsky.app"    # Optional self-hosted FxBluesky API v2 URL
 
+# [codemode]
+# enabled = false          # Opt-in: enable sandboxed JS code_execute tool for composing tools & MCP servers
+# mode = "hybrid"          # hybrid (keep non-MCP tools direct, MCP catalog-only) | only (code_execute + pinned only)
+# pinned = []              # Optional tool names/globs to keep directly exposed
+# timeout_seconds = 60     # Per-execution timeout (max 300)
+# max_tool_calls = 50      # Max nested tool calls per execution
+# max_concurrency = 4      # Max concurrent nested tool calls
+# max_result_bytes = 262144
+# enable_llm = true        # Expose one-shot llm(prompt, opts?) helper inside scripts
+# max_executions = 50      # Retained execution audit records in SQLite
+
 [mcp_servers]
 # [mcp_servers.example]
 # command = "npx"
